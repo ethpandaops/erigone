@@ -727,7 +727,7 @@ index 8940a94..d3b8e19 100644
  	&utils.CommitmentPlainValuesFlag,
  }
 diff --git a/node/eth/backend.go b/node/eth/backend.go
-index 51527e0..9836a60 100644
+index 99b5abb..4be1dfd 100644
 --- a/node/eth/backend.go
 +++ b/node/eth/backend.go
 @@ -1060,8 +1060,23 @@ func (s *Ethereum) Init(stack *node.Node, config *ethconfig.Config) error {
@@ -755,10 +755,10 @@ index 51527e0..9836a60 100644
  		mcpSrv, err := newMCPRPCServer(s.apiList, &httpRpcCfg, s.logger)
  		if err != nil {
 diff --git a/node/ethconfig/config.go b/node/ethconfig/config.go
-index 039f756..535af5b 100644
+index 03136d8..8451e14 100644
 --- a/node/ethconfig/config.go
 +++ b/node/ethconfig/config.go
-@@ -250,6 +250,8 @@ type Config struct {
+@@ -251,6 +251,8 @@ type Config struct {
  
  	// Ethstats service
  	Ethstats string
