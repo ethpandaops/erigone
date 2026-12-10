@@ -33,6 +33,7 @@ import (
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/tests/testutil"
 	erigontypes "github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/rpc/rpchelper"
 )
@@ -91,8 +92,9 @@ func TestPrecompileCallsReplayMatchCallTracer(t *testing.T) {
 }
 
 // TestPrecompileCallsFollowFork runs a contract that calls bn256Add with a point off the curve, which
-// fails and consumes the gas it was given, P-256 verification (0x100), modexp, and identity with value
-// the contract cannot pay, before and after Osaka. Before Osaka 0x100 is an empty account.
+// fails and consumes the gas it was given, P-256 verification (0x100), modexp, identity with value
+// the contract cannot pay, and sha256 by DELEGATECALL, before and after Osaka. Before Osaka 0x100 is
+// an empty account.
 func TestPrecompileCallsFollowFork(t *testing.T) {
 	doc := readPrecompileReplay(t)
 
@@ -107,6 +109,7 @@ func TestPrecompileCallsFollowFork(t *testing.T) {
 		asmMstore(0x300, 1), asmMstore(0x320, 1), asmMstore(0x340, 1), asmMstore8(0x360, 2), asmMstore8(0x361, 3), asmMstore8(0x362, 5),
 		asmStaticCall(0x05, 0x300, 99, 0x600, 1),
 		asmCall(0x04, 1, 0x00, 4, 0x600, 4),
+		asmDelegateCall(0x02, 0x00, 0x20, 0x600, 0x20),
 	)
 
 	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
@@ -124,8 +127,9 @@ func TestPrecompileCallsFollowFork(t *testing.T) {
 		gas        uint64
 	}
 
-	failedPairing := &execution.PrecompileCall{Success: false, GasUsed: callGas, InputSize: 0x80}
+	failedAdd := &execution.PrecompileCall{Success: false, GasUsed: callGas, InputSize: 0x80}
 	unpaidIdentity := &execution.PrecompileCall{Success: false, InputSize: 4}
+	sha256Call := &execution.PrecompileCall{Success: true, GasUsed: 72, InputSize: 0x20}
 
 	osaka := *chainspec.Mainnet.Config.OsakaTime
 
@@ -134,16 +138,18 @@ func TestPrecompileCallsFollowFork(t *testing.T) {
 		calls map[string]want
 	}{
 		"osaka": {osaka, map[string]want{
-			"0x0000000000000000000000000000000000000006": {precompile: failedPairing, gas: callGas},
+			"0x0000000000000000000000000000000000000006": {precompile: failedAdd, gas: callGas},
 			"0x0000000000000000000000000000000000000100": {precompile: &execution.PrecompileCall{Success: true, GasUsed: 6900, InputSize: 0xa0}, gas: 6900},
 			"0x0000000000000000000000000000000000000005": {precompile: &execution.PrecompileCall{Success: true, GasUsed: 500, InputSize: 99, Input: modexpInput}, gas: 500},
 			"0x0000000000000000000000000000000000000004": {precompile: unpaidIdentity},
+			"0x0000000000000000000000000000000000000002": {precompile: sha256Call, gas: 72},
 		}},
 		"prague": {osaka - 1, map[string]want{
-			"0x0000000000000000000000000000000000000006": {precompile: failedPairing, gas: callGas},
+			"0x0000000000000000000000000000000000000006": {precompile: failedAdd, gas: callGas},
 			"0x0000000000000000000000000000000000000100": {},
 			"0x0000000000000000000000000000000000000005": {precompile: &execution.PrecompileCall{Success: true, GasUsed: 200, InputSize: 99, Input: modexpInput}, gas: 200},
 			"0x0000000000000000000000000000000000000004": {precompile: unpaidIdentity},
+			"0x0000000000000000000000000000000000000002": {precompile: sha256Call, gas: 72},
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -322,4 +328,35 @@ func asmCall(addr, value, argsOffset, argsLength, retOffset, retLength uint64) [
 	}
 
 	return append(append(code, asmPush(callGas)...), byte(vm.CALL), byte(vm.POP))
+}
+
+func asmDelegateCall(addr, argsOffset, argsLength, retOffset, retLength uint64) []byte {
+	var code []byte
+
+	for _, v := range []uint64{retLength, retOffset, argsLength, argsOffset, addr} {
+		code = append(code, asmPush(v)...)
+	}
+
+	return append(append(code, asmPush(callGas)...), byte(vm.DELEGATECALL), byte(vm.POP))
+}
+
+// TestPrecompileEnterWithoutCall enters a precompile the way an EIP-8141 frame transaction does on
+// erigon main, with no CALL opcode behind it: first before any opcode, then after a frame that ended on
+// STOP. Neither may panic or attach the call to an opcode that did not make it.
+func TestPrecompileEnterWithoutCall(t *testing.T) {
+	tracer := NewStructLogTracer(StructLogConfig{})
+	sha256 := accounts.InternAddress(common.HexToAddress("0x02"))
+
+	tracer.OnEnter(1, byte(vm.CALL), accounts.Address{}, sha256, true, []byte{1}, 100_000, uint256.Int{}, nil)
+	tracer.OnExit(1, nil, 72, nil, false)
+
+	tracer.OnOpcode(0, byte(vm.STOP), 100_000, 0, newMockOpContext(0), nil, 1, nil)
+	tracer.OnExit(1, nil, 0, nil, false)
+
+	tracer.OnEnter(1, byte(vm.CALL), accounts.Address{}, sha256, true, []byte{1}, 100_000, uint256.Int{}, nil)
+	tracer.OnExit(1, nil, 72, nil, false)
+
+	for i, log := range tracer.StructLogs() {
+		require.Nil(t, log.Precompile, "log %d %s", i, log.Op)
+	}
 }

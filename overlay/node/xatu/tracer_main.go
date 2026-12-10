@@ -104,6 +104,11 @@ type StructLogTracer struct {
 	// When execution returns to the CREATE's depth, the created address is on the stack.
 	pendingCreates []pendingCreate
 
+	// lastCallIdx is the index of the last log when it is a CALL-family opcode, or -1:
+	// the call a precompile entry belongs to. A frame transaction (EIP-8141) can enter a
+	// precompile with no CALL opcode behind it.
+	lastCallIdx int
+
 	// pendingPrecompile is the index of the CALL-family log whose precompile call has
 	// entered and not yet exited, or -1. Precompiles run no opcodes and call nothing, so
 	// the next exit is theirs.
@@ -117,6 +122,7 @@ func NewStructLogTracer(cfg StructLogConfig) *StructLogTracer {
 		logs:              make([]execution.StructLog, 0, 256),
 		pendingIdx:        make([]int, 0, 16), // EVM max depth is 1024, but 16 is typical
 		pendingCreates:    nil,
+		lastCallIdx:       -1,
 		pendingPrecompile: -1,
 	}
 }
@@ -293,6 +299,11 @@ func (t *StructLogTracer) OnOpcode(pc uint64, opcode byte, gas, cost uint64, sco
 	t.logs = append(t.logs, log)
 	t.setPendingIdx(depth, logIdx)
 
+	t.lastCallIdx = -1
+	if isCallOpcode(op) {
+		t.lastCallIdx = logIdx
+	}
+
 	// Track CREATE/CREATE2 opcodes for address resolution.
 	// The created address will be extracted when execution returns to this depth.
 	if isCreateOpcode(op) {
@@ -369,14 +380,15 @@ func (t *StructLogTracer) resolvePendingCreates(currentDepth int, scope tracing.
 }
 
 // OnEnter records a call into a precompile of the active fork on the CALL-family log that made
-// it, which is the last log: the EVM enters the callee while executing that opcode. Calls the
-// transaction itself makes (depth 0) have no such log.
-func (t *StructLogTracer) OnEnter(depth int, _ byte, _ accounts.Address, to accounts.Address, precompile bool, input []byte, _ uint64, _ uint256.Int, _ []byte) {
-	if !precompile || depth == 0 {
+// it, which is the last log: the EVM enters the callee while executing that opcode. A call
+// with no such log (the transaction's own call, a frame transaction's frame) is not recorded.
+func (t *StructLogTracer) OnEnter(_ int, _ byte, _ accounts.Address, to accounts.Address, precompile bool, input []byte, _ uint64, _ uint256.Int, _ []byte) {
+	if !precompile || t.lastCallIdx < 0 {
 		return
 	}
 
-	t.pendingPrecompile = len(t.logs) - 1
+	t.pendingPrecompile = t.lastCallIdx
+	t.lastCallIdx = -1
 	t.logs[t.pendingPrecompile].Precompile = &execution.PrecompileCall{
 		InputSize: uint32(len(input)), //nolint:gosec // input is bounded by memory gas
 		Input:     execution.KeepPrecompileInput(execution.Address(to.Value()), input),
@@ -386,6 +398,8 @@ func (t *StructLogTracer) OnEnter(depth int, _ byte, _ accounts.Address, to acco
 // OnExit is called when execution exits. A call into a precompile exits with the precompile's
 // error, which also covers a call that failed before the precompile ran.
 func (t *StructLogTracer) OnExit(depth int, output []byte, gasUsed uint64, err error, _ bool) {
+	t.lastCallIdx = -1
+
 	if depth != 0 {
 		if t.pendingPrecompile >= 0 {
 			call := t.logs[t.pendingPrecompile].Precompile
