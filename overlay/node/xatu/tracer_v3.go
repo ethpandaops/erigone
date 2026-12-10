@@ -113,6 +113,9 @@ type StructLogTracer struct {
 	// entered and not yet exited, or -1. Precompiles run no opcodes and call nothing, so
 	// the next exit is theirs.
 	pendingPrecompile int
+
+	// rootPrecompile is the transaction's own call when it is sent straight to a precompile.
+	rootPrecompile *execution.PrecompileCall
 }
 
 // NewStructLogTracer creates a new structlog tracer.
@@ -378,19 +381,28 @@ func (t *StructLogTracer) resolvePendingCreates(currentDepth int, scope tracing.
 }
 
 // OnEnter records a call into a precompile of the active fork on the CALL-family log that made
-// it, which is the last log: the EVM enters the callee while executing that opcode. A call
-// with no such log (the transaction's own call, a frame transaction's frame) is not recorded.
-func (t *StructLogTracer) OnEnter(_ int, _ byte, _ common.Address, to common.Address, precompile bool, input []byte, _ uint64, _ uint256.Int, _ []byte) {
-	if !precompile || t.lastCallIdx < 0 {
+// it, which is the last log: the EVM enters the callee while executing that opcode. A
+// transaction sent straight to a precompile (depth 0) is recorded as the root call. Any other
+// call with no CALL log behind it (a frame transaction's frame) is not recorded.
+func (t *StructLogTracer) OnEnter(depth int, _ byte, _ common.Address, to common.Address, precompile bool, input []byte, _ uint64, _ uint256.Int, _ []byte) {
+	if !precompile || (t.lastCallIdx < 0 && depth != 0) {
+		return
+	}
+
+	call := &execution.PrecompileCall{
+		InputSize: uint32(len(input)), //nolint:gosec // input is bounded by memory gas
+		Input:     execution.KeepPrecompileInput(execution.Address(to), input),
+	}
+
+	if t.lastCallIdx < 0 {
+		t.rootPrecompile = call
+
 		return
 	}
 
 	t.pendingPrecompile = t.lastCallIdx
 	t.lastCallIdx = -1
-	t.logs[t.pendingPrecompile].Precompile = &execution.PrecompileCall{
-		InputSize: uint32(len(input)), //nolint:gosec // input is bounded by memory gas
-		Input:     execution.KeepPrecompileInput(execution.Address(to), input),
-	}
+	t.logs[t.pendingPrecompile].Precompile = call
 }
 
 // OnExit is called when execution exits. A call into a precompile exits with the precompile's
@@ -409,6 +421,11 @@ func (t *StructLogTracer) OnExit(depth int, output []byte, gasUsed uint64, err e
 		return
 	}
 
+	if t.rootPrecompile != nil {
+		t.rootPrecompile.Success = err == nil
+		t.rootPrecompile.GasUsed = gasUsed
+	}
+
 	t.output = make([]byte, len(output))
 	copy(t.output, output)
 	t.err = err
@@ -420,6 +437,7 @@ func (t *StructLogTracer) GetTraceTransaction() *execution.TraceTransaction {
 		Gas:               t.gasUsed,
 		Failed:            t.err != nil,
 		PrecompilesTraced: true,
+		RootPrecompile:    t.rootPrecompile,
 		Structlogs:        t.logs,
 	}
 

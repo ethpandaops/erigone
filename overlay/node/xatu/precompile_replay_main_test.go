@@ -5,6 +5,7 @@ package xatu
 import (
 	"compress/gzip"
 	"context"
+	"crypto/ecdsa"
 	"encoding/hex"
 	"encoding/json"
 	"math/big"
@@ -153,18 +154,11 @@ func TestPrecompileCallsFollowFork(t *testing.T) {
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			header := doc.Header
+			header := erigontypes.CopyHeader(&doc.Header)
 			header.Time = tt.time
 
-			signer := erigontypes.MakeSigner(chainspec.Mainnet.Config, header.Number.Uint64(), header.Time)
-			txn, err := erigontypes.SignTx(&erigontypes.DynamicFeeTransaction{
-				CommonTx: erigontypes.CommonTx{GasLimit: 1_000_000, To: &contract},
-				ChainID:  *uint256.NewInt(1),
-				FeeCap:   *header.BaseFee,
-			}, *signer, key)
-			require.NoError(t, err)
-
-			frames := replayFrames(t, &header, prestate, txn)
+			frames := replayFrames(t, header, prestate, signTestTx(t, header, key, contract, 1_000_000, nil))
+			require.Zero(t, frames[0].ErrorCount, "replay failed")
 
 			var called []string
 
@@ -186,6 +180,68 @@ func TestPrecompileCallsFollowFork(t *testing.T) {
 			require.Len(t, called, len(tt.calls))
 		})
 	}
+}
+
+// TestTransactionToPrecompile sends transactions straight to precompiles, which run no opcodes, so only
+// the root row can carry the call.
+func TestTransactionToPrecompile(t *testing.T) {
+	doc := readPrecompileReplay(t)
+
+	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	require.NoError(t, err)
+
+	prestate := erigontypes.GenesisAlloc{crypto.PubkeyToAddress(key.PublicKey): {Balance: big.NewInt(1e18)}}
+
+	modexpInput := make([]byte, 99)
+	modexpInput[31], modexpInput[63], modexpInput[95] = 1, 1, 1
+	modexpInput[96], modexpInput[97], modexpInput[98] = 2, 3, 5
+
+	offCurve := make([]byte, 0x80)
+	offCurve[31], offCurve[63] = 1, 1
+
+	osaka := *chainspec.Mainnet.Config.OsakaTime
+
+	for name, tt := range map[string]struct {
+		time uint64
+		to   string
+		data []byte
+		want func(intrinsic uint64) *execution.PrecompileCall
+	}{
+		"modexp": {osaka, "0x05", modexpInput, func(uint64) *execution.PrecompileCall {
+			return &execution.PrecompileCall{Success: true, GasUsed: 500, InputSize: 99, Input: modexpInput}
+		}},
+		"failed bn256Add takes all its gas": {osaka, "0x06", offCurve, func(intrinsic uint64) *execution.PrecompileCall {
+			return &execution.PrecompileCall{Success: false, GasUsed: 100_000 - intrinsic, InputSize: 0x80}
+		}},
+		"0x100 before Osaka is an empty account": {osaka - 1, "0x0100", make([]byte, 160), func(uint64) *execution.PrecompileCall {
+			return nil
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			header := erigontypes.CopyHeader(&doc.Header)
+			header.Time = tt.time
+
+			frames := replayFrames(t, header, prestate, signTestTx(t, header, key, common.HexToAddress(tt.to), 100_000, tt.data))
+
+			require.Len(t, frames, 1)
+			require.NotNil(t, frames[0].IntrinsicGas)
+			require.Equal(t, tt.want(*frames[0].IntrinsicGas), frames[0].Precompile)
+		})
+	}
+}
+
+func signTestTx(t *testing.T, header *erigontypes.Header, key *ecdsa.PrivateKey, to common.Address, gas uint64, data []byte) erigontypes.Transaction {
+	t.Helper()
+
+	signer := erigontypes.MakeSigner(chainspec.Mainnet.Config, header.Number.Uint64(), header.Time)
+	txn, err := erigontypes.SignTx(&erigontypes.DynamicFeeTransaction{
+		CommonTx: erigontypes.CommonTx{GasLimit: gas, To: &to, Data: data},
+		ChainID:  *uint256.NewInt(1),
+		FeeCap:   *header.BaseFee,
+	}, *signer, key)
+	require.NoError(t, err)
+
+	return txn
 }
 
 func readPrecompileReplay(t *testing.T) *precompileReplay {
@@ -213,7 +269,10 @@ func replayPrecompileFrames(t *testing.T, header *erigontypes.Header, prestate e
 
 	var out []structlog_agg.CallFrameRow
 
-	for _, frame := range replayFrames(t, header, prestate, txn) {
+	frames := replayFrames(t, header, prestate, txn)
+	require.Zero(t, frames[0].ErrorCount, "replay failed")
+
+	for _, frame := range frames {
 		if frame.Precompile != nil {
 			out = append(out, frame)
 		}
@@ -223,7 +282,7 @@ func replayPrecompileFrames(t *testing.T, header *erigontypes.Header, prestate e
 }
 
 // replayFrames executes txn against prestate on mainnet rules at header and returns its structlog_agg
-// summary rows in frame order.
+// summary rows in frame order. The root row's error_count says whether the transaction failed.
 func replayFrames(t *testing.T, header *erigontypes.Header, prestate erigontypes.GenesisAlloc, txn erigontypes.Transaction) []structlog_agg.CallFrameRow {
 	t.Helper()
 
@@ -265,7 +324,6 @@ func replayFrames(t *testing.T, header *erigontypes.Header, prestate erigontypes
 
 	rows, err := processor.ExtractCallFrames(ctx, replayBlock{number: header.Number.ToBig()}, newTransactionAdapter(txn, signer))
 	require.NoError(t, err)
-	require.False(t, src.failed, "replay failed")
 
 	var frames []structlog_agg.CallFrameRow
 
