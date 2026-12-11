@@ -21,6 +21,8 @@ package xatu
 import (
 	"encoding/hex"
 
+	"github.com/holiman/uint256"
+
 	"github.com/ethpandaops/execution-processor/pkg/ethereum/execution"
 
 	"github.com/erigontech/erigon/execution/tracing"
@@ -101,15 +103,30 @@ type StructLogTracer struct {
 	// pendingCreates tracks CREATE/CREATE2 opcodes waiting for their result address.
 	// When execution returns to the CREATE's depth, the created address is on the stack.
 	pendingCreates []pendingCreate
+
+	// lastCallIdx is the index of the last log when it is a CALL-family opcode, or -1:
+	// the call a precompile entry belongs to. A frame transaction (EIP-8141) can enter a
+	// precompile with no CALL opcode behind it.
+	lastCallIdx int
+
+	// pendingPrecompile is the index of the CALL-family log whose precompile call has
+	// entered and not yet exited, or -1. Precompiles run no opcodes and call nothing, so
+	// the next exit is theirs.
+	pendingPrecompile int
+
+	// rootPrecompile is the transaction's own call when it is sent straight to a precompile.
+	rootPrecompile *execution.PrecompileCall
 }
 
 // NewStructLogTracer creates a new structlog tracer.
 func NewStructLogTracer(cfg StructLogConfig) *StructLogTracer {
 	return &StructLogTracer{
-		cfg:            cfg,
-		logs:           make([]execution.StructLog, 0, 256),
-		pendingIdx:     make([]int, 0, 16), // EVM max depth is 1024, but 16 is typical
-		pendingCreates: nil,
+		cfg:               cfg,
+		logs:              make([]execution.StructLog, 0, 256),
+		pendingIdx:        make([]int, 0, 16), // EVM max depth is 1024, but 16 is typical
+		pendingCreates:    nil,
+		lastCallIdx:       -1,
+		pendingPrecompile: -1,
 	}
 }
 
@@ -118,6 +135,7 @@ func (t *StructLogTracer) Hooks() *tracing.Hooks {
 	return &tracing.Hooks{
 		OnTxStart: t.OnTxStart,
 		OnTxEnd:   t.OnTxEnd,
+		OnEnter:   t.OnEnter,
 		OnExit:    t.OnExit,
 		OnOpcode:  t.OnOpcode,
 	}
@@ -284,6 +302,11 @@ func (t *StructLogTracer) OnOpcode(pc uint64, opcode byte, gas, cost uint64, sco
 	t.logs = append(t.logs, log)
 	t.setPendingIdx(depth, logIdx)
 
+	t.lastCallIdx = -1
+	if isCallOpcode(op) {
+		t.lastCallIdx = logIdx
+	}
+
 	// Track CREATE/CREATE2 opcodes for address resolution.
 	// The created address will be extracted when execution returns to this depth.
 	if isCreateOpcode(op) {
@@ -359,10 +382,50 @@ func (t *StructLogTracer) resolvePendingCreates(currentDepth int, scope tracing.
 	}
 }
 
-// OnExit is called when execution exits.
-func (t *StructLogTracer) OnExit(depth int, output []byte, _ uint64, err error, _ bool) {
-	if depth != 0 {
+// OnEnter records a call into a precompile of the active fork on the CALL-family log that made
+// it, which is the last log: the EVM enters the callee while executing that opcode. A
+// transaction sent straight to a precompile (depth 0) is recorded as the root call. Any other
+// call with no CALL log behind it (a frame transaction's frame) is not recorded.
+func (t *StructLogTracer) OnEnter(depth int, _ byte, _ accounts.Address, to accounts.Address, precompile bool, input []byte, _ uint64, _ uint256.Int, _ []byte) {
+	if !precompile || (t.lastCallIdx < 0 && depth != 0) {
 		return
+	}
+
+	call := &execution.PrecompileCall{
+		InputSize: uint32(len(input)), //nolint:gosec // input is bounded by memory gas
+		Input:     execution.KeepPrecompileInput(execution.Address(to.Value()), input),
+	}
+
+	if t.lastCallIdx < 0 {
+		t.rootPrecompile = call
+
+		return
+	}
+
+	t.pendingPrecompile = t.lastCallIdx
+	t.lastCallIdx = -1
+	t.logs[t.pendingPrecompile].Precompile = call
+}
+
+// OnExit is called when execution exits. A call into a precompile exits with the precompile's
+// error, which also covers a call that failed before the precompile ran.
+func (t *StructLogTracer) OnExit(depth int, output []byte, gasUsed uint64, err error, _ bool) {
+	t.lastCallIdx = -1
+
+	if depth != 0 {
+		if t.pendingPrecompile >= 0 {
+			call := t.logs[t.pendingPrecompile].Precompile
+			call.Success = err == nil
+			call.GasUsed = gasUsed
+			t.pendingPrecompile = -1
+		}
+
+		return
+	}
+
+	if t.rootPrecompile != nil {
+		t.rootPrecompile.Success = err == nil
+		t.rootPrecompile.GasUsed = gasUsed
 	}
 
 	t.output = make([]byte, len(output))
@@ -373,9 +436,11 @@ func (t *StructLogTracer) OnExit(depth int, output []byte, _ uint64, err error, 
 // GetTraceTransaction returns the trace result in execution-processor format.
 func (t *StructLogTracer) GetTraceTransaction() *execution.TraceTransaction {
 	trace := &execution.TraceTransaction{
-		Gas:        t.gasUsed,
-		Failed:     t.err != nil,
-		Structlogs: t.logs,
+		Gas:               t.gasUsed,
+		Failed:            t.err != nil,
+		PrecompilesTraced: true,
+		RootPrecompile:    t.rootPrecompile,
+		Structlogs:        t.logs,
 	}
 
 	if len(t.output) > 0 {
