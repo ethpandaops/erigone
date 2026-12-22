@@ -190,28 +190,11 @@ func TestStateGasByOpcode(t *testing.T) {
 		// Above 2^24 gas the transaction starts with a state-gas reservoir, and state gas leaves gas_left alone.
 		for pool, gasLimit := range map[string]uint64{"gas left": 1_000_000, "reservoir": 1<<24 + 1_000_000} {
 			t.Run(name+"/"+pool, func(t *testing.T) {
-				key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
-				require.NoError(t, err)
-
 				root := common.HexToAddress("0x00000000000000000000000000000000c0ffee00")
-				doc := readHoodiReplay(t, hoodiStateGasReplay)
-				doc.Prestate = erigontypes.GenesisAlloc{
-					crypto.PubkeyToAddress(key.PublicKey): {Balance: big.NewInt(1e18)},
-					root:                                  {Balance: big.NewInt(100), Code: append(tt.root, stop)},
-					child:                                 {Balance: big.NewInt(0), Code: append(tt.child, stop)},
-				}
-
-				signer := erigontypes.MakeSigner(chainspec.Hoodi.Config, doc.Header.Number.Uint64(), doc.Header.Time)
-				txn, err := erigontypes.SignTx(&erigontypes.DynamicFeeTransaction{
-					CommonTx: erigontypes.CommonTx{GasLimit: gasLimit, To: &root},
-					ChainID:  *uint256.MustFromBig(chainspec.Hoodi.Config.ChainID.ToBig()),
-					FeeCap:   *doc.Header.BaseFee,
-				}, *signer, key)
-				require.NoError(t, err)
-
-				var raw hexBuffer
-				require.NoError(t, txn.MarshalBinary(&raw))
-				doc.RawTransaction, doc.TransactionHash = hexutil.Encode(raw), txn.Hash().Hex()
+				doc := signedReplay(t, erigontypes.GenesisAlloc{
+					root:  {Balance: big.NewInt(100), Code: append(tt.root, stop)},
+					child: {Balance: big.NewInt(0), Code: append(tt.child, stop)},
+				}, erigontypes.CommonTx{GasLimit: gasLimit, To: &root})
 
 				src := newAmsterdamReplaySource(t, doc)
 				rows := extractReplayRows(t, src, src.txn, doc)
@@ -225,6 +208,73 @@ func TestStateGasByOpcode(t *testing.T) {
 				requireGasAddsUp(t, rows.frames, src.gas-intrinsic)
 			})
 		}
+	}
+}
+
+// signedReplay is a transaction of ours on top of prestate, in a Hoodi block.
+func signedReplay(t *testing.T, prestate erigontypes.GenesisAlloc, tx erigontypes.CommonTx) *hoodiReplay {
+	t.Helper()
+
+	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+	require.NoError(t, err)
+
+	doc := readHoodiReplay(t, hoodiStateGasReplay)
+	doc.Prestate = prestate
+	doc.Prestate[crypto.PubkeyToAddress(key.PublicKey)] = erigontypes.GenesisAccount{Balance: big.NewInt(1e18)}
+
+	signer := erigontypes.MakeSigner(chainspec.Hoodi.Config, doc.Header.Number.Uint64(), doc.Header.Time)
+	txn, err := erigontypes.SignTx(&erigontypes.DynamicFeeTransaction{
+		CommonTx: tx,
+		ChainID:  *uint256.MustFromBig(chainspec.Hoodi.Config.ChainID.ToBig()),
+		FeeCap:   *doc.Header.BaseFee,
+	}, *signer, key)
+	require.NoError(t, err)
+
+	var raw hexBuffer
+	require.NoError(t, txn.MarshalBinary(&raw))
+	doc.RawTransaction, doc.TransactionHash = hexutil.Encode(raw), txn.Hash().Hex()
+
+	return doc
+}
+
+// TestFailedTransactionGasMatchesChain requires a failed transaction's rows to hold all the gas it was charged,
+// and its simulation to pay as much outside its opcodes.
+func TestFailedTransactionGasMatchesChain(t *testing.T) {
+	empty := common.HexToAddress("0x00000000000000000000000000000000deadbeef")
+
+	// Both read memory far out: one cannot pay for it, the other can and then reverts.
+	outOfGas := []byte{byte(vm.PUSH4), 0xff, 0xff, 0xff, 0xff, byte(vm.MLOAD)}
+	revert := []byte{byte(vm.PUSH2), 0xff, 0xff, byte(vm.MLOAD), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.REVERT)}
+
+	for name, tx := range map[string]erigontypes.CommonTx{
+		"creation out of gas, its account paid from gas left":      {GasLimit: 1_000_000, Data: outOfGas},
+		"creation out of gas, its account paid from the reservoir": {GasLimit: 1<<24 + 1_000_000, Data: outOfGas},
+		"creation out of gas, its account paid from both":          {GasLimit: 1<<24 + 100_000, Data: outOfGas},
+		"creation that reverts":                                    {GasLimit: 1_000_000, Data: revert},
+		"creation out of gas before it starts":                     {GasLimit: 150_000, Data: outOfGas},
+		"transfer to a new account out of gas":                     {GasLimit: 150_000, To: &empty, Value: *uint256.NewInt(1)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			doc := signedReplay(t, erigontypes.GenesisAlloc{}, tx)
+			src := newAmsterdamReplaySource(t, doc)
+			rows := extractReplayRows(t, src, src.txn, doc).frames
+			root := rootRow(t, rows)
+
+			require.True(t, src.failed)
+			require.Equal(t, src.gas, *root.IntrinsicGas+root.GasCumulative)
+			require.Zero(t, *root.StateGas)
+
+			topLevel := root.GasCumulative
+			for _, row := range rows {
+				if row.Operation != "" {
+					topLevel -= row.Gas
+				}
+			}
+
+			result, _ := simulate(t, src, nil)
+			require.Equal(t, src.gas, result.GasUsed)
+			require.Equal(t, topLevel, result.TopLevelGas)
+		})
 	}
 }
 

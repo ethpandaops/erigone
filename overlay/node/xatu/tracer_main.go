@@ -469,7 +469,7 @@ func (t *StructLogTracer) captureExit(depth int, output []byte, gasUsed mdgas.Md
 		t.rootPrecompile.GasUsed = gasUsed.Execution
 	}
 
-	t.topLevel.exit(output, rootDeposit, params.Keccak256WordGas, err)
+	t.topLevel.exit(output, gasUsed.Execution, rootDeposit, params.Keccak256WordGas, err)
 
 	t.output = make([]byte, len(output))
 	copy(t.output, output)

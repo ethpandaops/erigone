@@ -31,7 +31,7 @@ func init() {
 		hooks.OnExitV2 = func(depth int, output []byte, gasUsed mdgas.MdGasUsage, err error, reverted bool) {
 			deposit := t.stateGas.exit(gasUsed.State, reverted)
 			if depth == 0 {
-				t.topLevel.exit(output, deposit, t.schedule.ToVMGasSchedule().GetOr(vm.GasKeyKeccak256Word, params.Keccak256WordGas), err)
+				t.topLevel.exit(output, gasUsed.Execution, deposit, t.schedule.ToVMGasSchedule().GetOr(vm.GasKeyKeccak256Word, params.Keccak256WordGas), err)
 			}
 
 			t.OnExit(depth, output, gasUsed.Execution, err, reverted)
@@ -61,6 +61,11 @@ func (g *topLevelGas) change(before, after mdgas.MdGas, reason tracing.GasChange
 		if g.exited {
 			g.total -= after.Total() - before.Total()
 			g.state -= after.Total() - before.Total()
+		}
+	case tracing.GasChangeCallFailedExecution:
+		// A creation that ran out of gas also loses what it got back for its account.
+		if g.exited {
+			g.total += before.Total() - after.Total()
 		}
 	}
 }

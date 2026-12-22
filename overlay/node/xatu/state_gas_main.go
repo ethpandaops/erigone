@@ -49,15 +49,15 @@ type topLevelGas struct {
 	exited bool // the root frame has ended
 }
 
-// exit ends the root frame. deposit is the state gas of its code deposit, which also hashes the code at
-// wordGas per word.
-func (g *topLevelGas) exit(output []byte, deposit int64, wordGas uint64, err error) {
+// exit ends the root frame, which used executionGas. deposit is the state gas of its code deposit, which
+// also hashes the code at wordGas per word.
+func (g *topLevelGas) exit(output []byte, executionGas uint64, deposit int64, wordGas uint64, err error) {
 	g.exited = true
 
 	switch {
 	case errors.Is(err, vm.ErrRuntimeOutOfGas):
-		// The transaction could not pay its charges before the root frame, which undoes them.
-		g.total, g.state = 0, 0
+		// The transaction could not pay its charges before the root frame, which undoes them and burns its gas.
+		g.total, g.state = executionGas, 0
 	case err == nil && deposit > 0:
 		g.total += uint64(deposit) + wordGas*vm.ToWordSize(uint64(len(output)))
 		g.state += uint64(deposit)
