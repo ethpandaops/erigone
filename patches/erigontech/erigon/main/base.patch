@@ -1,8 +1,8 @@
 diff --git a/cmd/utils/flags.go b/cmd/utils/flags.go
-index 793c1cf..631261f 100644
+index a86dfbd0ad..c9e4a68be5 100644
 --- a/cmd/utils/flags.go
 +++ b/cmd/utils/flags.go
-@@ -1292,6 +1292,12 @@ var (
+@@ -1305,6 +1305,12 @@ var (
  		Usage: "Suppress background state-aggregator (Domain/Hist/II) file build/merge and E2 block-snapshot retirement goroutines so execution is not perturbed by housekeeping work (legacy env var: NO_BACKGROUND_E3_BUILD=true). Diagnostic / focused-performance-testing use only — NOT an operational setting.",
  		Value: false,
  	}
@@ -15,7 +15,7 @@ index 793c1cf..631261f 100644
  )
  
  var MetricFlags = []cli.Flag{&MetricsEnabledFlag, &MetricsHTTPFlag, &MetricsPortFlag}
-@@ -2113,6 +2119,9 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
+@@ -2215,6 +2221,9 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
  
  	cfg.Ethstats = ctx.String(EthStatsURLFlag.Name)
  
@@ -23,10 +23,10 @@ index 793c1cf..631261f 100644
 +	cfg.XatuConfig = ctx.String(XatuConfigFlag.Name)
 +
  	warnParallelCommitmentDeprecated(ctx, logger)
- 	setCommitmentV3(ctx)
+ 	setCommitmentV3(ctx, nodeConfig.Dirs, chain, logger, cfg.Snapshot)
  
 diff --git a/common/math/integer.go b/common/math/integer.go
-index 95ca56f..7344d2a 100644
+index 95ca56f359..7344d2a50f 100644
 --- a/common/math/integer.go
 +++ b/common/math/integer.go
 @@ -139,3 +139,12 @@ func NextPowerOfTwo(n uint64) uint64 {
@@ -43,10 +43,10 @@ index 95ca56f..7344d2a 100644
 +	return x - y
 +}
 diff --git a/execution/protocol/txn_executor.go b/execution/protocol/txn_executor.go
-index b1621ee..7133702 100644
+index 1f62a57d2b..fc1736a759 100644
 --- a/execution/protocol/txn_executor.go
 +++ b/execution/protocol/txn_executor.go
-@@ -454,6 +454,14 @@ func (st *TxnExecutor) Execute(refunds bool, gasBailout bool) (result *evmtypes.
+@@ -470,6 +470,14 @@ func (st *TxnExecutor) Execute(refunds bool, gasBailout bool) (result *evmtypes.
  	rules := st.evm.ChainRules()
  	vmConfig := st.evm.Config()
  	intrinsicGasResult, overflow := intrinsicGas(msg, rules, vmConfig.HasEip3860(rules))
@@ -61,16 +61,64 @@ index b1621ee..7133702 100644
  	if overflow {
  		return nil, ErrGasUintOverflow
  	}
+diff --git a/execution/state/transaction_state.go b/execution/state/transaction_state.go
+index d3f7844b47..e6e90a3f8b 100644
+--- a/execution/state/transaction_state.go
++++ b/execution/state/transaction_state.go
+@@ -132,6 +132,9 @@ func (aa AccessSet) Merge(other AccessSet) AccessSet {
+ 	return dst
+ }
+ 
++// Xatu: IntraBlockState is what the erigon releases call TransactionState. The overlay builds against both.
++type IntraBlockState = TransactionState
++
+ // TransactionState is responsible for caching and managing state changes
+ // that occur during block's execution.
+ // NOT THREAD SAFE!
+@@ -2443,6 +2446,11 @@ func (ts *TransactionState) WithTxContext(blockNum uint64, txIndex int) *Transac
+ 	return ts
+ }
+ 
++// Xatu: SetTxContext is WithTxContext under the name the erigon releases give it.
++func (ts *TransactionState) SetTxContext(blockNum uint64, txIndex int) {
++	ts.WithTxContext(blockNum, txIndex)
++}
++
+ // ResetLogs empties the block's aggregated logs and the per-tx logs and takes the
+ // numbering back to zero, keeping the state changes Reset would drop.
+ func (ts *TransactionState) ResetLogs() {
+diff --git a/execution/tracing/hooks.go b/execution/tracing/hooks.go
+index c853680b06..ec951b520c 100644
+--- a/execution/tracing/hooks.go
++++ b/execution/tracing/hooks.go
+@@ -56,6 +56,9 @@ type TransactionState interface {
+ 	GetRefund() uint64
+ }
+ 
++// Xatu: IntraBlockState is what the erigon releases call TransactionState. The overlay builds against both.
++type IntraBlockState = TransactionState
++
+ // VMContext provides the context for the EVM execution.
+ type VMContext struct {
+ 	Coinbase    accounts.Address
+@@ -66,6 +69,7 @@ type VMContext struct {
+ 	GasPrice         uint256.Int
+ 	ChainConfig      *chain.Config
+ 	TransactionState TransactionState
++	IntraBlockState  IntraBlockState // Xatu: TransactionState under its name in the erigon releases
+ 
+ 	// Rules is the resolved rule set the EVM ran under. Tracers classify
+ 	// precompiles from it rather than rebuilding one, so a chain whose forks or
 diff --git a/execution/vm/contracts.go b/execution/vm/contracts.go
-index f055ba3..9198356 100644
+index 65f8678908..6f9783adce 100644
 --- a/execution/vm/contracts.go
 +++ b/execution/vm/contracts.go
-@@ -264,8 +264,11 @@ func ActivePrecompiles(rules *chain.Rules) []accounts.Address {
- // - the returned bytes,
- // - the _remaining_ gas,
- // - any error that occurred
--func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
-+func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdgas.MdGas, tracer *tracing.Hooks, schedule *GasSchedule) ([]byte, mdgas.MdGas, error) {
+@@ -290,8 +290,11 @@ func ActivePrecompiles(rules *chain.Rules) []accounts.Address {
+ // then performs its optional state-dependent step. That step requires a non-nil ts.
+ // It returns the output, remaining gas, and any error. Paid charges are deducted
+ // even on error; the caller burns any remaining execution gas on exceptional halt.
+-func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdgas.MdGas, ts *state.TransactionState, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
++func RunPrecompiledContract(p PrecompiledContract, input []byte, suppliedGas mdgas.MdGas, ts *state.TransactionState, tracer *tracing.Hooks, schedule *GasSchedule) ([]byte, mdgas.MdGas, error) {
  	gasCost := p.RequiredGas(input)
 +	if schedule != nil {
 +		gasCost = PrecompileGasWithOverrides(schedule, p.Name(), input, gasCost)
@@ -79,175 +127,213 @@ index f055ba3..9198356 100644
  		return nil, suppliedGas, ErrOutOfGas
  	}
 diff --git a/execution/vm/contracts_bench_test.go b/execution/vm/contracts_bench_test.go
-index c0b272a..ebcaa11 100644
+index e76e1c2643..147da71e36 100644
 --- a/execution/vm/contracts_bench_test.go
 +++ b/execution/vm/contracts_bench_test.go
-@@ -167,7 +167,7 @@ func benchmarkPrecompiled(b *testing.B, addr string, test precompiledTest) {
+@@ -173,7 +173,7 @@ func benchmarkPrecompiled(b *testing.B, addr string, test precompiledTest) {
  		bench.ResetTimer()
  		for i := 0; i < bench.N; i++ {
  			copy(data, in)
--			res, _, err = RunPrecompiledContract(p, data, mdgas.MdGas{Execution: reqGas}, nil)
-+			res, _, err = RunPrecompiledContract(p, data, mdgas.MdGas{Execution: reqGas}, nil, nil)
+-			res, _, err = RunPrecompiledContract(p, data, mdgas.MdGas{Execution: reqGas}, nil, nil)
++			res, _, err = RunPrecompiledContract(p, data, mdgas.MdGas{Execution: reqGas}, nil, nil, nil)
  		}
  		bench.StopTimer()
  		elapsed := max(uint64(time.Since(start)), 1)
 diff --git a/execution/vm/contracts_fuzz_test.go b/execution/vm/contracts_fuzz_test.go
-index 03acd78..0dbc300 100644
+index 0dbc30024c..e9259e38fc 100644
 --- a/execution/vm/contracts_fuzz_test.go
 +++ b/execution/vm/contracts_fuzz_test.go
 @@ -40,7 +40,7 @@ func FuzzPrecompiledContracts(f *testing.F) {
  		inWant := string(input)
  		// Fuzzed input is expected to fail; the assertion below is about
  		// the precompile not mutating the caller's buffer.
--		_, _, _ = RunPrecompiledContract(p, input, mdgas.MdGas{Execution: gas}, nil)
-+		_, _, _ = RunPrecompiledContract(p, input, mdgas.MdGas{Execution: gas}, nil, nil)
+-		_, _, _ = RunPrecompiledContract(p, input, mdgas.MdGas{Execution: gas}, nil, nil)
++		_, _, _ = RunPrecompiledContract(p, input, mdgas.MdGas{Execution: gas}, nil, nil, nil)
  		if inHave := string(input); inWant != inHave {
  			t.Errorf("Precompiled %v modified input data", a)
  		}
 diff --git a/execution/vm/contracts_test.go b/execution/vm/contracts_test.go
-index 8bdbb8e..301d6ab 100644
+index 5d08f3c2f0..beb18ac2dc 100644
 --- a/execution/vm/contracts_test.go
 +++ b/execution/vm/contracts_test.go
-@@ -118,7 +118,7 @@ func testPrecompiled(t *testing.T, addr string, test precompiledTest) {
+@@ -125,7 +125,7 @@ func testPrecompiled(t *testing.T, addr string, test precompiledTest) {
  	gas := p.RequiredGas(in)
  	t.Run(fmt.Sprintf("%s-Gas=%d", test.Name, gas), func(t *testing.T) {
  		t.Parallel()
--		if res, _, err := RunPrecompiledContract(p, in, mdgas.MdGas{Execution: gas}, nil); err != nil {
-+		if res, _, err := RunPrecompiledContract(p, in, mdgas.MdGas{Execution: gas}, nil, nil); err != nil {
+-		if res, _, err := RunPrecompiledContract(p, in, mdgas.MdGas{Execution: gas}, nil, nil); err != nil {
++		if res, _, err := RunPrecompiledContract(p, in, mdgas.MdGas{Execution: gas}, nil, nil, nil); err != nil {
  			t.Error(err)
  		} else if common.Bytes2Hex(res) != test.Expected {
  			t.Errorf("Expected %v, got %v", test.Expected, common.Bytes2Hex(res))
-@@ -142,7 +142,7 @@ func testPrecompiledOOG(t *testing.T, addr string, test precompiledTest) {
+@@ -149,7 +149,7 @@ func testPrecompiledOOG(t *testing.T, addr string, test precompiledTest) {
  	t.Run(fmt.Sprintf("%s-Gas=%d", test.Name, gas), func(t *testing.T) {
  		t.Parallel()
  		suppliedGas := mdgas.MdGas{Execution: gas, State: 50_000}
--		_, remaining, err := RunPrecompiledContract(p, in, suppliedGas, nil)
-+		_, remaining, err := RunPrecompiledContract(p, in, suppliedGas, nil, nil)
+-		_, remaining, err := RunPrecompiledContract(p, in, suppliedGas, nil, nil)
++		_, remaining, err := RunPrecompiledContract(p, in, suppliedGas, nil, nil, nil)
  		require.ErrorIs(t, err, ErrOutOfGas)
  		require.Equal(t, suppliedGas, remaining)
  		// Verify that the precompile did not touch the input buffer
-@@ -159,7 +159,7 @@ func testPrecompiledFailure(addr string, test precompiledFailureTest, t *testing
+@@ -166,7 +166,7 @@ func testPrecompiledFailure(addr string, test precompiledFailureTest, t *testing
  	gas := p.RequiredGas(in)
  	t.Run(test.Name, func(t *testing.T) {
  		t.Parallel()
--		_, _, err := RunPrecompiledContract(p, in, mdgas.MdGas{Execution: gas}, nil)
-+		_, _, err := RunPrecompiledContract(p, in, mdgas.MdGas{Execution: gas}, nil, nil)
+-		_, _, err := RunPrecompiledContract(p, in, mdgas.MdGas{Execution: gas}, nil, nil)
++		_, _, err := RunPrecompiledContract(p, in, mdgas.MdGas{Execution: gas}, nil, nil, nil)
  		if err == nil || err.Error() != test.ExpectedError {
  			t.Errorf("Expected error [%v], got [%v]", test.ExpectedError, err)
  		}
-@@ -197,7 +197,7 @@ func TestPrecompiledModExpPotentialOutOfRange(t *testing.T) {
+@@ -204,7 +204,7 @@ func TestPrecompiledModExpPotentialOutOfRange(t *testing.T) {
  	hexString := "0x0000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000ffffffffffffffff0000000000000000000000000000000000000000000000000000000000000000ee"
  	input := hexutil.MustDecode(hexString)
  	maxGas := uint64(math.MaxUint64)
--	_, _, err := RunPrecompiledContract(modExpContract, input, mdgas.MdGas{Execution: maxGas}, nil)
-+	_, _, err := RunPrecompiledContract(modExpContract, input, mdgas.MdGas{Execution: maxGas}, nil, nil)
+-	_, _, err := RunPrecompiledContract(modExpContract, input, mdgas.MdGas{Execution: maxGas}, nil, nil)
++	_, _, err := RunPrecompiledContract(modExpContract, input, mdgas.MdGas{Execution: maxGas}, nil, nil, nil)
  	require.NoError(t, err)
  }
  
-@@ -208,52 +208,52 @@ func TestPrecompiledModExpInputEip7823(t *testing.T) {
+@@ -215,52 +215,52 @@ func TestPrecompiledModExpInputEip7823(t *testing.T) {
  	// length_of_EXPONENT = 1024; everything else is zero
  	in := common.Hex2Bytes("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004000000000000000000000000000000000000000000000000000000000000000000")
  	gas := pragueModExp.RequiredGas(in)
--	res, _, err := RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil)
-+	res, _, err := RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
+-	res, _, err := RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
++	res, _, err := RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil, nil, nil)
  	require.NoError(t, err)
  	assert.Equal(t, "", common.Bytes2Hex(res))
  	gas = osakaModExp.RequiredGas(in)
--	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil)
-+	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
+-	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
++	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil, nil, nil)
  	require.NoError(t, err)
  	assert.Equal(t, "", common.Bytes2Hex(res))
  
  	// length_of_EXPONENT = 1025; everything else is zero
  	in = common.Hex2Bytes("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004010000000000000000000000000000000000000000000000000000000000000000")
  	gas = pragueModExp.RequiredGas(in)
--	res, _, err = RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil)
-+	res, _, err = RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
+-	res, _, err = RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
++	res, _, err = RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil, nil, nil)
  	require.NoError(t, err)
  	assert.Equal(t, "", common.Bytes2Hex(res))
  	gas = osakaModExp.RequiredGas(in)
--	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil)
-+	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
+-	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
++	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil, nil, nil)
  	assert.ErrorIs(t, err, errModExpExponentLengthTooLarge)
  
  	// length_of_EXPONENT = 2048; everything else is zero
  	in = common.Hex2Bytes("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000008000000000000000000000000000000000000000000000000000000000000000000")
  	gas = pragueModExp.RequiredGas(in)
--	res, _, err = RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil)
-+	res, _, err = RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
+-	res, _, err = RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
++	res, _, err = RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil, nil, nil)
  	require.NoError(t, err)
  	assert.Equal(t, "", common.Bytes2Hex(res))
  	gas = osakaModExp.RequiredGas(in)
--	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil)
-+	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
+-	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
++	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil, nil, nil)
  	assert.ErrorIs(t, err, errModExpExponentLengthTooLarge)
  
  	// length_of_EXPONENT = 2^32; everything else is zero
  	in = common.Hex2Bytes("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000")
  	gas = pragueModExp.RequiredGas(in)
--	res, _, err = RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil)
-+	res, _, err = RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
+-	res, _, err = RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
++	res, _, err = RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil, nil, nil)
  	require.NoError(t, err)
  	assert.Equal(t, "", common.Bytes2Hex(res))
  	gas = osakaModExp.RequiredGas(in)
--	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil)
-+	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
+-	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
++	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil, nil, nil)
  	assert.ErrorIs(t, err, errModExpExponentLengthTooLarge)
  
  	// length_of_EXPONENT = 2^64; everything else is zero
  	in = common.Hex2Bytes("000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000")
  	gas = pragueModExp.RequiredGas(in)
--	res, _, err = RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil)
-+	res, _, err = RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
+-	res, _, err = RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
++	res, _, err = RunPrecompiledContract(pragueModExp, in, mdgas.MdGas{Execution: gas}, nil, nil, nil)
  	require.NoError(t, err)
  	assert.Equal(t, "", common.Bytes2Hex(res))
  	gas = osakaModExp.RequiredGas(in)
--	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil)
-+	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
+-	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil, nil)
++	_, _, err = RunPrecompiledContract(osakaModExp, in, mdgas.MdGas{Execution: gas}, nil, nil, nil)
  	assert.ErrorIs(t, err, errModExpExponentLengthTooLarge)
  }
  
-@@ -513,21 +513,21 @@ func TestCachedPrecompileOwnershipAndGas(t *testing.T) {
+@@ -567,7 +567,7 @@ func TestCachedPrecompileOwnershipAndGas(t *testing.T) {
  	p := &countingPrecompile{output: []byte{1, 2, 3}}
  	c := newCachedPrecompile(p, wholeInputKey, [21]byte{201})
  	input := fmt.Appendf(nil, "%s/%d", t.Name(), cacheTestID.Add(1))
--	out, gas, err := RunPrecompiledContract(c, input, mdgas.MdGas{Execution: 3050}, nil)
-+	out, gas, err := RunPrecompiledContract(c, input, mdgas.MdGas{Execution: 3050}, nil, nil)
+-	out, gas, err := RunPrecompiledContract(c, input, mdgas.MdGas{Execution: 3050}, nil, nil)
++	out, gas, err := RunPrecompiledContract(c, input, mdgas.MdGas{Execution: 3050}, nil, nil, nil)
  	if err != nil || gas.Execution != 50 {
  		t.Fatalf("gas=%v err=%v", gas, err)
  	}
+@@ -575,16 +575,16 @@ func TestCachedPrecompileOwnershipAndGas(t *testing.T) {
+ 		t.Fatal("a miss copied the output of a precompile that cannot append")
+ 	}
  	out[0] = 9
--	out, gas, err = RunPrecompiledContract(c, input, mdgas.MdGas{Execution: 3050}, nil)
-+	out, gas, err = RunPrecompiledContract(c, input, mdgas.MdGas{Execution: 3050}, nil, nil)
+-	out, gas, err = RunPrecompiledContract(c, input, mdgas.MdGas{Execution: 3050}, nil, nil)
++	out, gas, err = RunPrecompiledContract(c, input, mdgas.MdGas{Execution: 3050}, nil, nil, nil)
  	if err != nil || gas.Execution != 50 || !bytes.Equal(out, []byte{1, 2, 3}) || p.calls != 1 {
  		t.Fatalf("output=%x gas=%v calls=%d err=%v", out, gas, p.calls, err)
  	}
  	out[1] = 9
--	out, _, err = RunPrecompiledContract(c, input, mdgas.MdGas{Execution: 3000}, nil)
-+	out, _, err = RunPrecompiledContract(c, input, mdgas.MdGas{Execution: 3000}, nil, nil)
+-	out, _, err = RunPrecompiledContract(c, input, mdgas.MdGas{Execution: 3000}, nil, nil)
++	out, _, err = RunPrecompiledContract(c, input, mdgas.MdGas{Execution: 3000}, nil, nil, nil)
  	if err != nil || !bytes.Equal(out, []byte{1, 2, 3}) {
  		t.Fatal("cache output was mutated")
  	}
--	_, _, err = RunPrecompiledContract(c, input, mdgas.MdGas{Execution: 2999}, nil)
-+	_, _, err = RunPrecompiledContract(c, input, mdgas.MdGas{Execution: 2999}, nil, nil)
+-	_, _, err = RunPrecompiledContract(c, input, mdgas.MdGas{Execution: 2999}, nil, nil)
++	_, _, err = RunPrecompiledContract(c, input, mdgas.MdGas{Execution: 2999}, nil, nil, nil)
  	if !errors.Is(err, ErrOutOfGas) || p.calls != 1 {
  		t.Fatal("cache hit bypassed gas check")
  	}
+diff --git a/execution/vm/ecrecover_access_test.go b/execution/vm/ecrecover_access_test.go
+index b7fb3af410..f59cf0459d 100644
+--- a/execution/vm/ecrecover_access_test.go
++++ b/execution/vm/ecrecover_access_test.go
+@@ -99,7 +99,7 @@ func TestRunPrecompiledEcrecoverState(t *testing.T) {
+ 				t.Run(tc.name, func(t *testing.T) {
+ 					require.NoError(t, ts.SetCode(signer, tc.code, tracing.CodeChangeUnspecified))
+ 					initial := mdgas.MdGas{Execution: 10_000, State: 50_000}
+-					output, remaining, err := RunPrecompiledContract(p, input, initial, ts, nil)
++					output, remaining, err := RunPrecompiledContract(p, input, initial, ts, nil, nil)
+ 					require.NoError(t, err)
+ 					wantOutput, gasUsed := tc.output, tc.gasUsed
+ 					if !fork.bogota {
+@@ -157,7 +157,7 @@ func TestRunPrecompiledEcrecoverOutOfGas(t *testing.T) {
+ 						ts.AddAddressToAccessList(signer)
+ 					}
+ 					initial := mdgas.MdGas{Execution: tc.gas, State: 50_000}
+-					output, remaining, err := RunPrecompiledContract(implementation.p, input, initial, ts, nil)
++					output, remaining, err := RunPrecompiledContract(implementation.p, input, initial, ts, nil, nil)
+ 					require.ErrorIs(t, err, ErrOutOfGas)
+ 					require.Empty(t, output)
+ 					require.Equal(t, mdgas.MdGas{Execution: tc.remaining, State: initial.State}, remaining)
+@@ -183,7 +183,7 @@ func TestEcrecoverVouchedSignature(t *testing.T) {
+ 	precompile := Precompiles(&chain.Rules{IsBogota: true})[accounts.InternAddress(common.HexToAddress("0x01"))]
+ 	check := func(data, want []byte) {
+ 		t.Helper()
+-		got, left, err := RunPrecompiledContract(precompile, data, mdgas.MdGas{Execution: 3200}, ts, nil)
++		got, left, err := RunPrecompiledContract(precompile, data, mdgas.MdGas{Execution: 3200}, ts, nil, nil)
+ 		require.NoError(t, err)
+ 		require.Equal(t, want, got)
+ 		require.Zero(t, left)
 diff --git a/execution/vm/evm.go b/execution/vm/evm.go
-index 9e89fd1..7578e32 100644
+index 3f87ac14d1..10df0244ce 100644
 --- a/execution/vm/evm.go
 +++ b/execution/vm/evm.go
-@@ -46,13 +46,16 @@ func (evm *EVM) precompile(addr accounts.Address) (PrecompiledContract, bool) {
- // runPrecompile puts the identity output into the buffer a RETURN of the callee frame would use.
- func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdGas, tracer *tracing.Hooks) ([]byte, mdgas.MdGas, error) {
- 	if _, identity := p.(*dataCopy); !identity || len(input) == 0 {
--		return RunPrecompiledContract(p, input, gas, tracer)
-+		return RunPrecompiledContract(p, input, gas, tracer, evm.GasSchedule)
+@@ -95,7 +95,7 @@ func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdG
+ 		}
  	}
- 	buf := evm.outputBuffer(evm.depth+1, uint64(len(input)))
+ 	if identity && len(input) == 0 || !identity && appender == nil {
+-		return RunPrecompiledContract(p, input, gas, evm.intraBlockState, tracer)
++		return RunPrecompiledContract(p, input, gas, evm.intraBlockState, tracer, evm.GasSchedule)
+ 	}
+ 	var size uint64 // an appender's output size is known only after it runs; the cap is checked then
+ 	if identity {
+@@ -103,9 +103,12 @@ func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdG
+ 	}
+ 	buf := evm.outputBuffer(evm.depth+1, size)
  	if buf == nil {
--		return RunPrecompiledContract(p, input, gas, tracer)
-+		return RunPrecompiledContract(p, input, gas, tracer, evm.GasSchedule)
+-		return RunPrecompiledContract(p, input, gas, evm.intraBlockState, tracer)
++		return RunPrecompiledContract(p, input, gas, evm.intraBlockState, tracer, evm.GasSchedule)
  	}
  	gasCost := p.RequiredGas(input)
 +	if evm.GasSchedule != nil {
@@ -256,7 +342,7 @@ index 9e89fd1..7578e32 100644
  	if gas.Execution < gasCost {
  		return nil, gas, ErrOutOfGas
  	}
-@@ -114,6 +117,10 @@ type EVM struct {
+@@ -187,6 +190,10 @@ type EVM struct {
  	returnData []byte // Last CALL's return data for subsequent reuse
  
  	spareFrame *CallContext // a finished nested frame's context, see putCallContext
@@ -267,16 +353,7 @@ index 9e89fd1..7578e32 100644
  }
  
  // evmSizeClass is the Go allocation size class EVM fills. A field added here
-@@ -122,7 +129,7 @@ type EVM struct {
- // TestEVMFitsItsSizeClass is therefore a tripwire for the growth nobody meant,
- // not a budget — a build-time assert would also fire in every package that
- // grows an embedded type such as evmtypes.BlockContext.
--const evmSizeClass = 480
-+const evmSizeClass = 512
- 
- // ZeroUnpricedBaseFee returns blockCtx with the base fee dropped for a call that
- // skips the fee checks and puts no price on gas, so that its fee cap is never
-@@ -793,7 +800,7 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
+@@ -911,7 +918,7 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
  		if evm.chainRules.IsAmsterdam {
  			executionGas = params.Keccak256WordGas * ToWordSize(uint64(len(ret)))
  		} else {
@@ -285,22 +362,32 @@ index 9e89fd1..7578e32 100644
  		}
  		var gasOK bool
  		gasRemaining, _, gasOK = useMdGas(gasRemaining, executionGas, mdgas.ExecutionGas, evm.Config().Tracer, tracing.GasChangeCallCodeStorage)
+@@ -1038,6 +1045,7 @@ func (evm *EVM) GetVMContext() *tracing.VMContext {
+ 		GasPrice:         evm.TxContext.GasPrice,
+ 		ChainConfig:      evm.ChainConfig(),
+ 		TransactionState: evm.TransactionState(),
++		IntraBlockState:  evm.TransactionState(),
+ 		Rules:            &rules,
+ 		TxHash:           evm.TxHash,
+ 	}
 diff --git a/execution/vm/export_test.go b/execution/vm/export_test.go
-index 97ff0ec..0636e08 100644
+index 11282f797b..34321c2de2 100644
 --- a/execution/vm/export_test.go
 +++ b/execution/vm/export_test.go
-@@ -17,5 +17,5 @@
- package vm
+@@ -19,7 +19,7 @@ package vm
+ import "github.com/erigontech/erigon/execution/tracing"
  
  func MemoryGasCost(callContext *CallContext, newMemSize uint64) (uint64, error) {
 -	return memoryGasCost(callContext, newMemSize)
 +	return memoryGasCost(&EVM{}, callContext, newMemSize)
  }
+ 
+ func KeepsFastPath(tracer *tracing.Hooks) bool { return keepsFastPath(tracer) }
 diff --git a/execution/vm/gas_table.go b/execution/vm/gas_table.go
-index 6fa98ff..ed12769 100644
+index 98a3fb4db6..fc5cd625ab 100644
 --- a/execution/vm/gas_table.go
 +++ b/execution/vm/gas_table.go
-@@ -57,7 +57,7 @@ func coldStorageAccessCost(rules *chain.Rules) uint64 {
+@@ -93,7 +93,7 @@ func totalMemoryGas(words uint64) uint64 {
  
  // memoryGasCost calculates the quadratic gas for memory expansion. It does so
  // only for the memory region that is expanded, not the total memory.
@@ -309,16 +396,16 @@ index 6fa98ff..ed12769 100644
  	if newMemSize == 0 {
  		return 0, nil
  	}
-@@ -74,7 +74,7 @@ func memoryGasCost(callContext *CallContext, newMemSize uint64) (uint64, error)
+@@ -109,7 +109,7 @@ func memoryGasCost(callContext *CallContext, newMemSize uint64) (uint64, error)
+ 	newMemSize = newMemSizeWords * 32
  
  	if newMemSize > uint64(callContext.Memory.Len()) {
- 		square := newMemSizeWords * newMemSizeWords
--		linCoef := newMemSizeWords * params.MemoryGas
-+		linCoef := newMemSizeWords * evm.GasSchedule.GetOr(GasKeyMemory, params.MemoryGas)
- 		quadCoef := square / params.QuadCoeffDiv
- 		newTotalFee := linCoef + quadCoef
+-		newTotalFee := totalMemoryGas(newMemSizeWords)
++		newTotalFee := newMemSizeWords*evm.GasSchedule.GetOr(GasKeyMemory, params.MemoryGas) + newMemSizeWords*newMemSizeWords/params.QuadCoeffDiv
  
-@@ -95,9 +95,9 @@ func memoryGasCost(callContext *CallContext, newMemSize uint64) (uint64, error)
+ 		fee := newTotalFee - callContext.Memory.lastGasCost
+ 		callContext.Memory.lastGasCost = newTotalFee
+@@ -128,9 +128,9 @@ func memoryGasCost(callContext *CallContext, newMemSize uint64) (uint64, error)
  // EXTCODECOPY (stack position 3)
  // RETURNDATACOPY (stack position 2)
  func memoryCopierGas(stackpos int) gasFunc {
@@ -330,7 +417,7 @@ index 6fa98ff..ed12769 100644
  		if err != nil {
  			return mdgas.MdGasCost{}, err
  		}
-@@ -107,7 +107,7 @@ func memoryCopierGas(stackpos int) gasFunc {
+@@ -140,7 +140,7 @@ func memoryCopierGas(stackpos int) gasFunc {
  			return mdgas.MdGasCost{}, ErrGasUintOverflow
  		}
  
@@ -339,7 +426,7 @@ index 6fa98ff..ed12769 100644
  			return mdgas.MdGasCost{}, ErrGasUintOverflow
  		}
  
-@@ -259,26 +259,26 @@ func gasSStoreEIP2200(evm *EVM, callContext *CallContext, availableGas mdgas.MdG
+@@ -292,26 +292,26 @@ func gasSStoreEIP2200(evm *EVM, callContext *CallContext, availableGas mdgas.MdG
  }
  
  func makeGasLog(n uint64) gasFunc {
@@ -371,7 +458,7 @@ index 6fa98ff..ed12769 100644
  			return mdgas.MdGasCost{}, ErrGasUintOverflow
  		}
  		if gas, overflow = math.SafeAdd(gas, memorySizeGas); overflow {
-@@ -288,8 +288,8 @@ func makeGasLog(n uint64) gasFunc {
+@@ -321,8 +321,8 @@ func makeGasLog(n uint64) gasFunc {
  	}
  }
  
@@ -382,7 +469,7 @@ index 6fa98ff..ed12769 100644
  	if err != nil {
  		return mdgas.MdGasCost{}, err
  	}
-@@ -297,7 +297,7 @@ func gasKeccak256(_ *EVM, callContext *CallContext, availableGas mdgas.MdGas, me
+@@ -330,7 +330,7 @@ func gasKeccak256(_ *EVM, callContext *CallContext, availableGas mdgas.MdGas, me
  	if overflow {
  		return mdgas.MdGasCost{}, ErrGasUintOverflow
  	}
@@ -391,7 +478,7 @@ index 6fa98ff..ed12769 100644
  		return mdgas.MdGasCost{}, ErrGasUintOverflow
  	}
  	if gas, overflow = math.SafeAdd(gas, wordGas); overflow {
-@@ -309,8 +309,8 @@ func gasKeccak256(_ *EVM, callContext *CallContext, availableGas mdgas.MdGas, me
+@@ -342,8 +342,8 @@ func gasKeccak256(_ *EVM, callContext *CallContext, availableGas mdgas.MdGas, me
  // pureMemoryGascost is used by several operations, which aside from their
  // static cost have a dynamic cost which is solely based on the memory
  // expansion
@@ -402,7 +489,7 @@ index 6fa98ff..ed12769 100644
  	return mdgas.MdGasCost{Execution: g}, err
  }
  
-@@ -326,7 +326,7 @@ func gasCreate(evm *EVM, callContext *CallContext, availableGas mdgas.MdGas, mem
+@@ -359,7 +359,7 @@ func gasCreate(evm *EVM, callContext *CallContext, availableGas mdgas.MdGas, mem
  	if evm.readOnly {
  		return mdgas.MdGasCost{}, ErrWriteProtection
  	}
@@ -411,7 +498,7 @@ index 6fa98ff..ed12769 100644
  	return mdgas.MdGasCost{Execution: g}, err
  }
  
-@@ -353,14 +353,14 @@ func initCodeGas(evm *EVM, callContext *CallContext, availableGas mdgas.MdGas, m
+@@ -386,14 +386,14 @@ func initCodeGas(evm *EVM, callContext *CallContext, availableGas mdgas.MdGas, m
  	}
  	var gasPerWord uint64
  	if op == CREATE2 {
@@ -428,7 +515,7 @@ index 6fa98ff..ed12769 100644
  	}
  	// A uint64 byte length rounds up to at most 2^59 words of 32 bytes. Even
  	// at 8 gas per word (CREATE2 with EIP-3860), the product fits in uint64.
-@@ -498,11 +498,11 @@ func gasCreateAccount(evm *EVM, callContext *CallContext, availableGas mdgas.MdG
+@@ -531,11 +531,11 @@ func gasCreateAccount(evm *EVM, callContext *CallContext, availableGas mdgas.MdG
  	return gas, nil
  }
  
@@ -442,7 +529,7 @@ index 6fa98ff..ed12769 100644
  		overflow bool
  	)
  	if gas, overflow = math.SafeAdd(gas, params.ExpGas); overflow {
-@@ -511,11 +511,11 @@ func gasExpFrontier(_ *EVM, callContext *CallContext, availableGas mdgas.MdGas,
+@@ -544,11 +544,11 @@ func gasExpFrontier(_ *EVM, callContext *CallContext, availableGas mdgas.MdGas,
  	return mdgas.MdGasCost{Execution: gas}, nil
  }
  
@@ -456,7 +543,7 @@ index 6fa98ff..ed12769 100644
  		overflow bool
  	)
  	if gas, overflow = math.SafeAdd(gas, params.ExpGas); overflow {
-@@ -534,9 +534,9 @@ func statelessGasCall(evm *EVM, callContext *CallContext, availableGas mdgas.MdG
+@@ -567,9 +567,9 @@ func statelessGasCall(evm *EVM, callContext *CallContext, availableGas mdgas.MdG
  
  	transfersValue := !callContext.Stack.back(2).IsZero()
  	if transfersValue {
@@ -468,7 +555,7 @@ index 6fa98ff..ed12769 100644
  	if err != nil {
  		return mdgas.MdGasCost{}, transfersValue, err
  	}
-@@ -607,7 +607,7 @@ func statefulGasCall(evm *EVM, callContext *CallContext, gas mdgas.MdGasCost, av
+@@ -640,7 +640,7 @@ func statefulGasCall(evm *EVM, callContext *CallContext, gas mdgas.MdGasCost, av
  				gas.State += params.StateGasNewAccount
  				callContext.newAccountCharged = true
  			} else {
@@ -477,7 +564,7 @@ index 6fa98ff..ed12769 100644
  			}
  		}
  	} else {
-@@ -620,7 +620,7 @@ func statefulGasCall(evm *EVM, callContext *CallContext, gas mdgas.MdGasCost, av
+@@ -653,7 +653,7 @@ func statefulGasCall(evm *EVM, callContext *CallContext, gas mdgas.MdGasCost, av
  		if !exists {
  			// note this doesn't need updating for amsterdam since
  			// this branch is only for paths before spurious dragon
@@ -486,7 +573,7 @@ index 6fa98ff..ed12769 100644
  		}
  	}
  
-@@ -656,7 +656,7 @@ func statefulGasCallCode(evm *EVM, callContext *CallContext, gas mdgas.MdGasCost
+@@ -689,7 +689,7 @@ func statefulGasCallCode(evm *EVM, callContext *CallContext, gas mdgas.MdGasCost
  }
  
  func statelessGasCallCode(evm *EVM, callContext *CallContext, availableGas mdgas.MdGas, memorySize uint64, withCallGasCalc bool) (mdgas.MdGasCost, bool, error) {
@@ -495,7 +582,7 @@ index 6fa98ff..ed12769 100644
  	if err != nil {
  		return mdgas.MdGasCost{}, false, err
  	}
-@@ -665,7 +665,7 @@ func statelessGasCallCode(evm *EVM, callContext *CallContext, availableGas mdgas
+@@ -698,7 +698,7 @@ func statelessGasCallCode(evm *EVM, callContext *CallContext, availableGas mdgas
  		overflow bool
  	)
  	if !callContext.Stack.back(2).IsZero() {
@@ -504,7 +591,7 @@ index 6fa98ff..ed12769 100644
  	}
  
  	if gas.Execution, overflow = math.SafeAdd(gas.Execution, memoryGas); overflow {
-@@ -709,7 +709,7 @@ func statefulGasDelegateCall(evm *EVM, callContext *CallContext, gas mdgas.MdGas
+@@ -742,7 +742,7 @@ func statefulGasDelegateCall(evm *EVM, callContext *CallContext, gas mdgas.MdGas
  }
  
  func statelessGasDelegateCall(evm *EVM, callContext *CallContext, availableGas mdgas.MdGas, memorySize uint64, withCallGasCalc bool) (mdgas.MdGasCost, bool, error) {
@@ -513,7 +600,7 @@ index 6fa98ff..ed12769 100644
  	if err != nil {
  		return mdgas.MdGasCost{}, false, err
  	}
-@@ -760,7 +760,7 @@ func statefulGasStaticCall(evm *EVM, callContext *CallContext, gas mdgas.MdGasCo
+@@ -804,7 +804,7 @@ func statefulGasStaticCall(evm *EVM, callContext *CallContext, gas mdgas.MdGasCo
  }
  
  func statelessGasStaticCall(evm *EVM, callContext *CallContext, availableGas mdgas.MdGas, memorySize uint64, withCallGasCalc bool) (mdgas.MdGasCost, bool, error) {
@@ -522,7 +609,7 @@ index 6fa98ff..ed12769 100644
  	if err != nil {
  		return mdgas.MdGasCost{}, false, err
  	}
-@@ -817,7 +817,7 @@ func gasSelfdestruct(evm *EVM, callContext *CallContext, availableGas mdgas.MdGa
+@@ -861,7 +861,7 @@ func gasSelfdestruct(evm *EVM, callContext *CallContext, availableGas mdgas.MdGa
  				return mdgas.MdGasCost{}, err
  			}
  			if empty && !balance.IsZero() {
@@ -530,10 +617,10 @@ index 6fa98ff..ed12769 100644
 +				gas.Execution += evm.GasSchedule.GetOr(GasKeyCreateBySelfDestruct, params.CreateBySelfdestructGas)
  			}
  		} else {
- 			exist, err := evm.IntraBlockState().Exist(address)
-@@ -827,7 +827,7 @@ func gasSelfdestruct(evm *EVM, callContext *CallContext, availableGas mdgas.MdGa
+ 			exist, err := evm.TransactionState().Exist(address)
+@@ -871,7 +871,7 @@ func gasSelfdestruct(evm *EVM, callContext *CallContext, availableGas mdgas.MdGa
  			// Exist() reads account state for gas calculation — record for BAL.
- 			evm.IntraBlockState().MarkAddressAccess(address, false)
+ 			evm.TransactionState().MarkAddressAccess(address, false)
  			if !exist {
 -				gas.Execution += params.CreateBySelfdestructGas
 +				gas.Execution += evm.GasSchedule.GetOr(GasKeyCreateBySelfDestruct, params.CreateBySelfdestructGas)
@@ -541,7 +628,7 @@ index 6fa98ff..ed12769 100644
  		}
  	}
 diff --git a/execution/vm/interpreter.go b/execution/vm/interpreter.go
-index 0122234..824c376 100644
+index 4a4ed00170..46d4ea736c 100644
 --- a/execution/vm/interpreter.go
 +++ b/execution/vm/interpreter.go
 @@ -62,6 +62,10 @@ type Config struct {
@@ -555,7 +642,7 @@ index 0122234..824c376 100644
  }
  
  func (vmConfig *Config) HasEip3860(rules *chain.Rules) bool {
-@@ -461,7 +465,18 @@ func LookupInstructionSet(rules *chain.Rules) JumpTable {
+@@ -496,7 +500,18 @@ func LookupInstructionSet(rules *chain.Rules) JumpTable {
  	return *jumpTable(rules, Config{})
  }
  
@@ -575,7 +662,7 @@ index 0122234..824c376 100644
  	switch {
  	case chainRules.IsBogota:
 diff --git a/execution/vm/jump_table.go b/execution/vm/jump_table.go
-index a5aff6a..bcf76d1 100644
+index 3fd1c8cc22..9bdc9808c0 100644
 --- a/execution/vm/jump_table.go
 +++ b/execution/vm/jump_table.go
 @@ -54,6 +54,17 @@ type operation struct {
@@ -597,7 +684,7 @@ index a5aff6a..bcf76d1 100644
  	frontierInstructionSet         = newFrontierInstructionSet()
  	homesteadInstructionSet        = newHomesteadInstructionSet()
 diff --git a/execution/vm/operations_acl.go b/execution/vm/operations_acl.go
-index 175c797..623b05f 100644
+index 5a1246f645..c63a3504eb 100644
 --- a/execution/vm/operations_acl.go
 +++ b/execution/vm/operations_acl.go
 @@ -50,9 +50,10 @@ func makeGasSStoreFunc(clearingRefund uint64) gasFunc {
@@ -631,11 +718,11 @@ index 175c797..623b05f 100644
 +		return mdgas.MdGasCost{Execution: evm.GasSchedule.GetOr(GasKeySloadWarm, params.WarmStorageReadCostEIP2929)}, nil
  	}
  	addr, slot := callContext.Address(), callContext.peekStorageKey(evm)
- 	if evm.IntraBlockState().SlotKnownWarm(addr, slot) {
+ 	if evm.TransactionState().SlotKnownWarm(addr, slot) {
 -		return mdgas.MdGasCost{Execution: params.WarmStorageReadCostEIP2929}, nil
 +		return mdgas.MdGasCost{Execution: evm.GasSchedule.GetOr(GasKeySloadWarm, params.WarmStorageReadCostEIP2929)}, nil
  	}
- 	if _, slotMod := evm.IntraBlockState().AddSlotToAccessList(addr, slot); slotMod {
+ 	if _, slotMod := evm.TransactionState().AddSlotToAccessList(addr, slot); slotMod {
 -		return mdgas.MdGasCost{Execution: coldStorageAccessCost(evm.chainRules)}, nil
 +		return mdgas.MdGasCost{Execution: evm.GasSchedule.GetOr(GasKeySloadCold, coldStorageAccessCost(evm.chainRules))}, nil
  	}
@@ -645,7 +732,7 @@ index 175c797..623b05f 100644
  
  // gasExtCodeCopyEIP2929 implements extcodecopy according to EIP-2929
 @@ -177,7 +178,7 @@ func gasExtCodeCopyEIP2929(evm *EVM, callContext *CallContext, scopeGas mdgas.Md
- 	if evm.IntraBlockState().AddAddressToAccessList(addr) {
+ 	if evm.TransactionState().AddAddressToAccessList(addr) {
  		var overflow bool
  		// We charge (cold-warm), since 'warm' is already charged as constantGas
 -		if gas.Execution, overflow = math.SafeAdd(gas.Execution, coldAccountAccessCost(evm.chainRules)-params.WarmStorageReadCostEIP2929); overflow {
@@ -655,7 +742,7 @@ index 175c797..623b05f 100644
  		return gas, nil
 @@ -197,7 +198,7 @@ func gasEip2929AccountCheck(evm *EVM, callContext *CallContext, scopeGas mdgas.M
  	// If the caller cannot afford the cost, this change will be rolled back
- 	if evm.IntraBlockState().AddAddressToAccessList(addr) {
+ 	if evm.TransactionState().AddAddressToAccessList(addr) {
  		// The warm storage read cost is already charged as constantGas
 -		return mdgas.MdGasCost{Execution: coldAccountAccessCost(evm.chainRules) - params.WarmStorageReadCostEIP2929}, nil
 +		return mdgas.MdGasCost{Execution: evm.GasSchedule.GetOr(GasKeyCallCold, coldAccountAccessCost(evm.chainRules)) - evm.GasSchedule.GetOr(GasKeyCallWarm, params.WarmStorageReadCostEIP2929)}, nil
@@ -668,13 +755,13 @@ index 175c797..623b05f 100644
  		// the cost to charge for cold access, if any, is Cold - Warm
 -		coldCost := params.ColdAccountAccessCostEIP2929 - params.WarmStorageReadCostEIP2929
 +		coldCost := evm.GasSchedule.GetOr(GasKeyCallCold, coldAccountAccessCost(evm.chainRules)) - evm.GasSchedule.GetOr(GasKeyCallWarm, params.WarmStorageReadCostEIP2929)
- 		warmAccess := evm.IntraBlockState().AddressInAccessList(addr)
+ 		warmAccess := evm.TransactionState().AddressInAccessList(addr)
  		if !warmAccess {
  			// Charge the remaining difference here already, to correctly calculate available
 @@ -277,7 +278,7 @@ func makeSelfdestructGasFn(refundsEnabled bool) gasFunc {
  		}
  		// If the caller cannot afford the cost, this change will be rolled back
- 		if !evm.IntraBlockState().AddressInAccessList(address) {
+ 		if !evm.TransactionState().AddressInAccessList(address) {
 -			gas.Execution = coldAccountAccessCost(evm.chainRules)
 +			gas.Execution = evm.GasSchedule.GetOr(GasKeyCallCold, coldAccountAccessCost(evm.chainRules))
  			if scopeGas.Execution < gas.Execution {
@@ -689,15 +776,15 @@ index 175c797..623b05f 100644
  			}
  		}
  
-@@ -337,13 +338,13 @@ func makeCallVariantGasCallEIP7702(statelessCalculator statelessGasFunc, statefu
- 			return mdgas.MdGasCost{}, ErrWriteProtection
+@@ -341,13 +342,13 @@ func makeCallVariantGasCallEIP7702(statelessCalculator statelessGasFunc, statefu
+ 		if !repeat {
+ 			callContext.callee.addr, callContext.callee.code = accounts.Address{}, accounts.Code{}
  		}
- 		addr := evm.intraBlockState.InternAddress(callContext.Stack.back(1))
 -		coldAccountAccess := coldAccountAccessCost(evm.ChainRules())
 +		coldAccountAccess := evm.GasSchedule.GetOr(GasKeyCallCold, coldAccountAccessCost(evm.ChainRules()))
  		// Check slot presence in the access list
  		var accessGas uint64
- 		if !evm.intraBlockState.AddressInAccessList(addr) {
+ 		if !repeat && !evm.intraBlockState.AddressInAccessList(addr) {
  			// The WarmStorageReadCostEIP2929 (100) is already deducted in the form of a constant cost, so
  			// the cost to charge for cold access, if any, is Cold - Warm
 -			accessGas = coldAccountAccess - params.WarmStorageReadCostEIP2929
@@ -705,7 +792,7 @@ index 175c797..623b05f 100644
  			// Charge the remaining difference here already, to correctly calculate available
  			// gas for call
  			if availableGas.Execution < accessGas {
-@@ -403,7 +404,7 @@ func makeCallVariantGasCallEIP7702(statelessCalculator statelessGasFunc, statefu
+@@ -410,7 +411,7 @@ func makeCallVariantGasCallEIP7702(statelessCalculator statelessGasFunc, statefu
  			if !evm.intraBlockState.AddressInAccessList(dd) {
  				delegationGas = coldAccountAccess
  			} else {
@@ -715,10 +802,10 @@ index 175c797..623b05f 100644
  			_, err := evm.intraBlockState.GetCode(addr)
  			if err != nil {
 diff --git a/node/cli/default_flags.go b/node/cli/default_flags.go
-index 8940a94..d3b8e19 100644
+index a3470e41c5..d050ca4219 100644
 --- a/node/cli/default_flags.go
 +++ b/node/cli/default_flags.go
-@@ -291,5 +291,7 @@ var DefaultFlags = []cli.Flag{
+@@ -292,5 +292,7 @@ var DefaultFlags = []cli.Flag{
  	&utils.MCPPortFlag,
  
  	&utils.ErigondbDomainStepsInFrozenFileFlag,
@@ -727,10 +814,10 @@ index 8940a94..d3b8e19 100644
  	&utils.CommitmentPlainValuesFlag,
  }
 diff --git a/node/eth/backend.go b/node/eth/backend.go
-index 99b5abb..4be1dfd 100644
+index c19e2c2be2..79aae4fe1d 100644
 --- a/node/eth/backend.go
 +++ b/node/eth/backend.go
-@@ -1060,8 +1060,23 @@ func (s *Ethereum) Init(stack *node.Node, config *ethconfig.Config) error {
+@@ -1069,8 +1069,23 @@ func (s *Ethereum) Init(stack *node.Node, config *ethconfig.Config) error {
  		s.logger.Info("[witness-cache] eager witness cache enabled", "blocks", jsonrpc.WitnessCacheCapacity(httpRpcCfg.WitnessCacheBlocks), "headCapture", headCaptureMode)
  	}
  
@@ -755,10 +842,10 @@ index 99b5abb..4be1dfd 100644
  		mcpSrv, err := newMCPRPCServer(s.apiList, &httpRpcCfg, s.logger)
  		if err != nil {
 diff --git a/node/ethconfig/config.go b/node/ethconfig/config.go
-index 03136d8..8451e14 100644
+index e08aa831f0..b64510f6d6 100644
 --- a/node/ethconfig/config.go
 +++ b/node/ethconfig/config.go
-@@ -251,6 +251,8 @@ type Config struct {
+@@ -247,6 +247,8 @@ type Config struct {
  
  	// Ethstats service
  	Ethstats string
