@@ -31,7 +31,7 @@ func init() {
 		hooks.OnExitV2 = func(depth int, output []byte, gasUsed mdgas.MdGasUsage, err error, reverted bool) {
 			deposit := t.stateGas.exit(gasUsed.State, reverted)
 			if depth == 0 {
-				t.topLevel.exit(output, deposit, err)
+				t.topLevel.exit(output, deposit, t.schedule.ToVMGasSchedule().GetOr(vm.GasKeyKeccak256Word, params.Keccak256WordGas), err)
 			}
 
 			t.OnExit(depth, output, gasUsed.Execution, err, reverted)

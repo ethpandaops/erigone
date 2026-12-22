@@ -465,6 +465,7 @@ func TestSimulationOverridesAmsterdamPrices(t *testing.T) {
 		{"0x5399fdc0", vm.GasKeyTxCall, 3_001, 1},
 		{"0x5399fdc0", vm.GasKeyTxValue, 6_001, 1},
 		{"0x9a3f5744", vm.GasKeyTxCreateBase, 24_001, 1},
+		{"0x9a3f5744", vm.GasKeyKeccak256Word, 7, 1}, // hashes the one word of code it deploys
 		{"0x856f4571", vm.GasKeyTxAuthCost, 7_817, 1},
 		{"0x856f4571", vm.GasKeyTxAccessListAddr, 2_901, 1},
 		{"0x856f4571", vm.GasKeyTxAccessListKey, 2_001, 3},

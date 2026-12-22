@@ -26,6 +26,7 @@ import (
 	"github.com/ethpandaops/execution-processor/pkg/ethereum/execution"
 
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -468,7 +469,7 @@ func (t *StructLogTracer) captureExit(depth int, output []byte, gasUsed mdgas.Md
 		t.rootPrecompile.GasUsed = gasUsed.Execution
 	}
 
-	t.topLevel.exit(output, rootDeposit, err)
+	t.topLevel.exit(output, rootDeposit, params.Keccak256WordGas, err)
 
 	t.output = make([]byte, len(output))
 	copy(t.output, output)

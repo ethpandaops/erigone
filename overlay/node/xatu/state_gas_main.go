@@ -9,7 +9,6 @@ import (
 
 	"github.com/ethpandaops/execution-processor/pkg/ethereum/execution"
 
-	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -50,8 +49,9 @@ type topLevelGas struct {
 	exited bool // the root frame has ended
 }
 
-// exit ends the root frame. deposit is the state gas of its code deposit.
-func (g *topLevelGas) exit(output []byte, deposit int64, err error) {
+// exit ends the root frame. deposit is the state gas of its code deposit, which also hashes the code at
+// wordGas per word.
+func (g *topLevelGas) exit(output []byte, deposit int64, wordGas uint64, err error) {
 	g.exited = true
 
 	switch {
@@ -59,7 +59,7 @@ func (g *topLevelGas) exit(output []byte, deposit int64, err error) {
 		// The transaction could not pay its charges before the root frame, which undoes them.
 		g.total, g.state = 0, 0
 	case err == nil && deposit > 0:
-		g.total += uint64(deposit) + params.Keccak256WordGas*vm.ToWordSize(uint64(len(output)))
+		g.total += uint64(deposit) + wordGas*vm.ToWordSize(uint64(len(output)))
 		g.state += uint64(deposit)
 	}
 }
