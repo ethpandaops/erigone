@@ -42,8 +42,42 @@ index 95ca56f..7344d2a 100644
 +	}
 +	return x - y
 +}
+diff --git a/execution/protocol/runtime_gas.go b/execution/protocol/runtime_gas.go
+index bb730c2..b6f0235 100644
+--- a/execution/protocol/runtime_gas.go
++++ b/execution/protocol/runtime_gas.go
+@@ -70,7 +70,7 @@ func HandleRuntimeCall(evm *vm.EVM, destination accounts.Address, value uint256.
+ 			if err != nil {
+ 				return gasRemaining, gasUsed, fmt.Errorf("%w: %w", vm.ErrIntraBlockStateFailed, err)
+ 			}
+-			if empty && !consumeGas(&gasRemaining, &gasUsed, params.StateGasNewAccount, mdgas.StateGas, evm.Config().Tracer, tracing.GasChangeRuntimeNewAccount) {
++			if empty && !consumeGas(&gasRemaining, &gasUsed, evm.StateGas(params.StateBytesNewAccount), mdgas.StateGas, evm.Config().Tracer, tracing.GasChangeRuntimeNewAccount) {
+ 				return gasRemaining, gasUsed, vm.ErrRuntimeOutOfGas
+ 			}
+ 		}
+@@ -90,9 +90,9 @@ func HandleRuntimeCall(evm *vm.EVM, destination accounts.Address, value uint256.
+ 		return gasRemaining, gasUsed, nil
+ 	}
+ 	if rules.IsAmsterdam {
+-		accessCost := params.ColdAccountAccessCostEIP8038
++		accessCost := evm.GasSchedule.GetOr(vm.GasKeyCallCold, params.ColdAccountAccessCostEIP8038)
+ 		if ibs.AddressInAccessList(delegatedTo) {
+-			accessCost = params.WarmStorageReadCostEIP2929
++			accessCost = evm.GasSchedule.GetOr(vm.GasKeyCallWarm, params.WarmStorageReadCostEIP2929)
+ 		}
+ 		if !consumeGas(&gasRemaining, &gasUsed, accessCost, mdgas.ExecutionGas, evm.Config().Tracer, tracing.GasChangeDelegatedDesignation) {
+ 			return gasRemaining, gasUsed, vm.ErrRuntimeOutOfGas
+@@ -113,7 +113,7 @@ func HandleRuntimeCreate(evm *vm.EVM, destination accounts.Address, gasRemaining
+ 	if err != nil {
+ 		return gasRemaining, gasUsed, fmt.Errorf("%w: %w", vm.ErrIntraBlockStateFailed, err)
+ 	}
+-	if empty && !consumeGas(&gasRemaining, &gasUsed, params.StateGasNewAccount, mdgas.StateGas, evm.Config().Tracer, tracing.GasChangeRuntimeNewAccount) {
++	if empty && !consumeGas(&gasRemaining, &gasUsed, evm.StateGas(params.StateBytesNewAccount), mdgas.StateGas, evm.Config().Tracer, tracing.GasChangeRuntimeNewAccount) {
+ 		return gasRemaining, gasUsed, vm.ErrRuntimeOutOfGas
+ 	}
+ 	return gasRemaining, gasUsed, nil
 diff --git a/execution/protocol/txn_executor.go b/execution/protocol/txn_executor.go
-index e78a83c..3b99580 100644
+index e78a83c..802cb69 100644
 --- a/execution/protocol/txn_executor.go
 +++ b/execution/protocol/txn_executor.go
 @@ -595,6 +595,16 @@ func (st *TxnExecutor) Execute(refunds bool, gasBailout bool) (result *evmtypes.
@@ -56,13 +90,31 @@ index e78a83c..3b99580 100644
 +		rules := st.evm.ChainRules()
 +		vmConfig := st.evm.Config()
 +		isEIP3860 := vmConfig.HasEip3860(rules)
-+		gas, floorGas := vm.CalcCustomIntrinsicGas(st.evm.GasSchedule, st.data, uint64(len(accessTuples)), uint64(accessTuples.StorageKeys()), contractCreation, rules.IsHomestead, rules.IsIstanbul, isEIP3860, rules.IsPrague, uint64(len(auths)))
++		gas, floorGas := vm.CalcCustomIntrinsicGas(st.evm.GasSchedule, st.data, uint64(len(accessTuples)), uint64(accessTuples.StorageKeys()), contractCreation, rules.IsHomestead, rules.IsIstanbul, isEIP3860, rules.IsPrague, uint64(len(auths)), !contractCreation && st.msg.To() == st.msg.From(), !st.msg.Value().IsZero(), rules.IsAmsterdam)
 +		intrinsicGasResult = mdgas.IntrinsicGasCalcResult{ExecutionGas: gas, FloorGasCost: floorGas}
 +		overflow = false
 +	}
  	if overflow {
  		return nil, ErrGasUintOverflow
  	}
+@@ -943,7 +953,7 @@ func (st *TxnExecutor) verifyAuthorities(auths []types.Authorization, chainID *u
+ 			return gasRemaining, gasUsed, fmt.Errorf("%w: %w", ErrTxnExecutionFailed, err)
+ 		}
+ 		if isAmsterdam {
+-			if !exists && !consumeGas(&gasRemaining, &gasUsed, params.StateGasNewAccount, mdgas.StateGas, st.evm.Config().Tracer, tracing.GasChangeTxAuthorization) {
++			if !exists && !consumeGas(&gasRemaining, &gasUsed, st.evm.StateGas(params.StateBytesNewAccount), mdgas.StateGas, st.evm.Config().Tracer, tracing.GasChangeTxAuthorization) {
+ 				return gasRemaining, gasUsed, vm.ErrRuntimeOutOfGas
+ 			}
+ 			if _, written := writtenAccounts[authority]; !written {
+@@ -959,7 +969,7 @@ func (st *TxnExecutor) verifyAuthorities(auths []types.Authorization, chainID *u
+ 			}
+ 			if auth.Address != (common.Address{}) {
+ 				if !preTxDelegated && !delegationSetFor[authority] {
+-					if !consumeGas(&gasRemaining, &gasUsed, params.StateGasAuthBase, mdgas.StateGas, st.evm.Config().Tracer, tracing.GasChangeTxAuthorization) {
++					if !consumeGas(&gasRemaining, &gasUsed, st.evm.StateGas(params.StateBytesAuthBase), mdgas.StateGas, st.evm.Config().Tracer, tracing.GasChangeTxAuthorization) {
+ 						return gasRemaining, gasUsed, vm.ErrRuntimeOutOfGas
+ 					}
+ 				}
 diff --git a/execution/vm/contracts.go b/execution/vm/contracts.go
 index ae16ec5..be21d3d 100644
 --- a/execution/vm/contracts.go
@@ -210,7 +262,7 @@ index 210f911..cdaf124 100644
  }
  
 diff --git a/execution/vm/evm.go b/execution/vm/evm.go
-index 5cfe402..a2c842b 100644
+index 5cfe402..0c38a83 100644
 --- a/execution/vm/evm.go
 +++ b/execution/vm/evm.go
 @@ -79,7 +79,8 @@ type EVM struct {
@@ -273,15 +325,27 @@ index 5cfe402..a2c842b 100644
  	case code.Len() > 0:
  		contract := Contract{caller: caller, addr: addr, Code: code.Bytes, CodeHash: code.Hash}
  		ret, gasRemaining, gasUsed, err = evm.Run(contract, gasRemaining, input, true)
-@@ -884,7 +888,7 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
+@@ -882,9 +886,9 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
+ 		// Pre-Amsterdam: GAS_CODE_DEPOSIT = 200/byte (execution only)
+ 		var executionGas uint64
  		if evm.chainRules.IsAmsterdam {
- 			executionGas = params.Keccak256WordGas * ToWordSize(uint64(len(ret)))
+-			executionGas = params.Keccak256WordGas * ToWordSize(uint64(len(ret)))
++			executionGas = evm.GasSchedule.GetOr(GasKeyKeccak256Word, params.Keccak256WordGas) * ToWordSize(uint64(len(ret)))
  		} else {
 -			executionGas = uint64(len(ret)) * params.CreateDataGas
 +			executionGas = uint64(len(ret)) * evm.GasSchedule.GetOr(GasKeyCreateData, params.CreateDataGas)
  		}
  		var gasOK bool
  		gasRemaining, _, gasOK = useMdGas(gasRemaining, executionGas, mdgas.ExecutionGas, evm.Config().Tracer, tracing.GasChangeCallCodeStorage)
+@@ -892,7 +896,7 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
+ 		var stateGas uint64
+ 		var depositStateSpill uint64
+ 		if gasOK && evm.chainRules.IsAmsterdam {
+-			stateGas = uint64(len(ret)) * params.CostPerStateByte
++			stateGas = evm.StateGas(uint64(len(ret)))
+ 			gasRemaining, depositStateSpill, gasOK = useMdGas(gasRemaining, stateGas, mdgas.StateGas, evm.Config().Tracer, tracing.GasChangeCallCodeStorage)
+ 		}
+ 
 diff --git a/execution/vm/export_test.go b/execution/vm/export_test.go
 index 97ff0ec..0636e08 100644
 --- a/execution/vm/export_test.go
@@ -294,11 +358,18 @@ index 97ff0ec..0636e08 100644
 +	return memoryGasCost(&EVM{}, callContext, newMemSize)
  }
 diff --git a/execution/vm/gas_table.go b/execution/vm/gas_table.go
-index f08e7de..64a3587 100644
+index f08e7de..0ea1120 100644
 --- a/execution/vm/gas_table.go
 +++ b/execution/vm/gas_table.go
-@@ -56,7 +56,7 @@ func coldStorageAccessCost(rules *chain.Rules) uint64 {
+@@ -54,9 +54,14 @@ func coldStorageAccessCost(rules *chain.Rules) uint64 {
+ 	return params.ColdSloadCostEIP2929
+ }
  
++// StateGas is the state gas (EIP-8037) of n bytes of new state.
++func (evm *EVM) StateGas(n uint64) uint64 {
++	return n * evm.GasSchedule.GetOr(GasKeyStateByte, params.CostPerStateByte)
++}
++
  // memoryGasCost calculates the quadratic gas for memory expansion. It does so
  // only for the memory region that is expanded, not the total memory.
 -func memoryGasCost(callContext *CallContext, newMemSize uint64) (uint64, error) {
@@ -306,7 +377,7 @@ index f08e7de..64a3587 100644
  	if newMemSize == 0 {
  		return 0, nil
  	}
-@@ -73,7 +73,7 @@ func memoryGasCost(callContext *CallContext, newMemSize uint64) (uint64, error)
+@@ -73,7 +78,7 @@ func memoryGasCost(callContext *CallContext, newMemSize uint64) (uint64, error)
  
  	if newMemSize > uint64(callContext.Memory.Len()) {
  		square := newMemSizeWords * newMemSizeWords
@@ -315,7 +386,7 @@ index f08e7de..64a3587 100644
  		quadCoef := square / params.QuadCoeffDiv
  		newTotalFee := linCoef + quadCoef
  
-@@ -94,9 +94,9 @@ func memoryGasCost(callContext *CallContext, newMemSize uint64) (uint64, error)
+@@ -94,9 +99,9 @@ func memoryGasCost(callContext *CallContext, newMemSize uint64) (uint64, error)
  // EXTCODECOPY (stack position 3)
  // RETURNDATACOPY (stack position 2)
  func memoryCopierGas(stackpos int) gasFunc {
@@ -327,7 +398,7 @@ index f08e7de..64a3587 100644
  		if err != nil {
  			return mdgas.MdGasCost{}, err
  		}
-@@ -106,7 +106,7 @@ func memoryCopierGas(stackpos int) gasFunc {
+@@ -106,7 +111,7 @@ func memoryCopierGas(stackpos int) gasFunc {
  			return mdgas.MdGasCost{}, ErrGasUintOverflow
  		}
  
@@ -336,7 +407,7 @@ index f08e7de..64a3587 100644
  			return mdgas.MdGasCost{}, ErrGasUintOverflow
  		}
  
-@@ -258,26 +258,26 @@ func gasSStoreEIP2200(evm *EVM, callContext *CallContext, availableGas mdgas.MdG
+@@ -258,26 +263,26 @@ func gasSStoreEIP2200(evm *EVM, callContext *CallContext, availableGas mdgas.MdG
  }
  
  func makeGasLog(n uint64) gasFunc {
@@ -368,7 +439,7 @@ index f08e7de..64a3587 100644
  			return mdgas.MdGasCost{}, ErrGasUintOverflow
  		}
  		if gas, overflow = math.SafeAdd(gas, memorySizeGas); overflow {
-@@ -287,8 +287,8 @@ func makeGasLog(n uint64) gasFunc {
+@@ -287,8 +292,8 @@ func makeGasLog(n uint64) gasFunc {
  	}
  }
  
@@ -379,7 +450,7 @@ index f08e7de..64a3587 100644
  	if err != nil {
  		return mdgas.MdGasCost{}, err
  	}
-@@ -296,7 +296,7 @@ func gasKeccak256(_ *EVM, callContext *CallContext, availableGas mdgas.MdGas, me
+@@ -296,7 +301,7 @@ func gasKeccak256(_ *EVM, callContext *CallContext, availableGas mdgas.MdGas, me
  	if overflow {
  		return mdgas.MdGasCost{}, ErrGasUintOverflow
  	}
@@ -388,7 +459,7 @@ index f08e7de..64a3587 100644
  		return mdgas.MdGasCost{}, ErrGasUintOverflow
  	}
  	if gas, overflow = math.SafeAdd(gas, wordGas); overflow {
-@@ -308,8 +308,8 @@ func gasKeccak256(_ *EVM, callContext *CallContext, availableGas mdgas.MdGas, me
+@@ -308,8 +313,8 @@ func gasKeccak256(_ *EVM, callContext *CallContext, availableGas mdgas.MdGas, me
  // pureMemoryGascost is used by several operations, which aside from their
  // static cost have a dynamic cost which is solely based on the memory
  // expansion
@@ -399,7 +470,7 @@ index f08e7de..64a3587 100644
  	return mdgas.MdGasCost{Execution: g}, err
  }
  
-@@ -325,7 +325,7 @@ func gasCreate(evm *EVM, callContext *CallContext, availableGas mdgas.MdGas, mem
+@@ -325,7 +330,7 @@ func gasCreate(evm *EVM, callContext *CallContext, availableGas mdgas.MdGas, mem
  	if evm.readOnly {
  		return mdgas.MdGasCost{}, ErrWriteProtection
  	}
@@ -408,7 +479,7 @@ index f08e7de..64a3587 100644
  	return mdgas.MdGasCost{Execution: g}, err
  }
  
-@@ -333,7 +333,7 @@ func gasCreate2(evm *EVM, callContext *CallContext, availableGas mdgas.MdGas, me
+@@ -333,7 +338,7 @@ func gasCreate2(evm *EVM, callContext *CallContext, availableGas mdgas.MdGas, me
  	if evm.readOnly {
  		return mdgas.MdGasCost{}, ErrWriteProtection
  	}
@@ -417,7 +488,7 @@ index f08e7de..64a3587 100644
  	if err != nil {
  		return mdgas.MdGasCost{}, err
  	}
-@@ -342,7 +342,7 @@ func gasCreate2(evm *EVM, callContext *CallContext, availableGas mdgas.MdGas, me
+@@ -342,7 +347,7 @@ func gasCreate2(evm *EVM, callContext *CallContext, availableGas mdgas.MdGas, me
  		return mdgas.MdGasCost{}, ErrGasUintOverflow
  	}
  	numWords := ToWordSize(size)
@@ -426,7 +497,7 @@ index f08e7de..64a3587 100644
  	if overflow {
  		return mdgas.MdGasCost{}, ErrGasUintOverflow
  	}
-@@ -357,7 +357,7 @@ func gasCreateEip3860(evm *EVM, callContext *CallContext, availableGas mdgas.MdG
+@@ -357,7 +362,7 @@ func gasCreateEip3860(evm *EVM, callContext *CallContext, availableGas mdgas.MdG
  	if evm.readOnly {
  		return mdgas.MdGasCost{}, ErrWriteProtection
  	}
@@ -435,7 +506,7 @@ index f08e7de..64a3587 100644
  	if err != nil {
  		return mdgas.MdGasCost{}, err
  	}
-@@ -370,7 +370,7 @@ func gasCreateEip3860(evm *EVM, callContext *CallContext, availableGas mdgas.MdG
+@@ -370,7 +375,7 @@ func gasCreateEip3860(evm *EVM, callContext *CallContext, availableGas mdgas.MdG
  	}
  	numWords := ToWordSize(size)
  	// Since size <= params.MaxInitCodeSize(Amsterdam), this multiplication cannot overflow
@@ -444,7 +515,7 @@ index f08e7de..64a3587 100644
  	gas.Execution, overflow = math.SafeAdd(gas.Execution, wordGas)
  	if overflow {
  		return mdgas.MdGasCost{}, ErrGasUintOverflow
-@@ -382,7 +382,7 @@ func gasCreate2Eip3860(evm *EVM, callContext *CallContext, availableGas mdgas.Md
+@@ -382,7 +387,7 @@ func gasCreate2Eip3860(evm *EVM, callContext *CallContext, availableGas mdgas.Md
  	if evm.readOnly {
  		return mdgas.MdGasCost{}, ErrWriteProtection
  	}
@@ -453,7 +524,7 @@ index f08e7de..64a3587 100644
  	if err != nil {
  		return mdgas.MdGasCost{}, err
  	}
-@@ -395,7 +395,7 @@ func gasCreate2Eip3860(evm *EVM, callContext *CallContext, availableGas mdgas.Md
+@@ -395,7 +400,7 @@ func gasCreate2Eip3860(evm *EVM, callContext *CallContext, availableGas mdgas.Md
  	}
  	numWords := ToWordSize(size)
  	// Since size <= params.MaxInitCodeSize(Amsterdam), this multiplication cannot overflow
@@ -462,7 +533,13 @@ index f08e7de..64a3587 100644
  	gas.Execution, overflow = math.SafeAdd(gas.Execution, wordGas)
  	if overflow {
  		return mdgas.MdGasCost{}, ErrGasUintOverflow
-@@ -444,11 +444,11 @@ func gasCreateAccount(evm *EVM, callContext *CallContext, availableGas mdgas.MdG
+@@ -439,16 +444,16 @@ func gasCreateAccount(evm *EVM, callContext *CallContext, availableGas mdgas.MdG
+ 	}
+ 	prepared.preparation, prepared.err = evm.prepareCreate(caller, prepared.address, *callContext.Stack.peek(), true, false, true)
+ 	if prepared.err == nil && prepared.preparation.chargeNewAccount {
+-		gas.State = params.StateGasNewAccount
++		gas.State = int64(evm.StateGas(params.StateBytesNewAccount))
+ 	}
  	return gas
  }
  
@@ -476,7 +553,7 @@ index f08e7de..64a3587 100644
  		overflow bool
  	)
  	if gas, overflow = math.SafeAdd(gas, params.ExpGas); overflow {
-@@ -457,11 +457,11 @@ func gasExpFrontier(_ *EVM, callContext *CallContext, availableGas mdgas.MdGas,
+@@ -457,11 +462,11 @@ func gasExpFrontier(_ *EVM, callContext *CallContext, availableGas mdgas.MdGas,
  	return mdgas.MdGasCost{Execution: gas}, nil
  }
  
@@ -490,7 +567,7 @@ index f08e7de..64a3587 100644
  		overflow bool
  	)
  	if gas, overflow = math.SafeAdd(gas, params.ExpGas); overflow {
-@@ -480,9 +480,9 @@ func statelessGasCall(evm *EVM, callContext *CallContext, availableGas mdgas.MdG
+@@ -480,9 +485,9 @@ func statelessGasCall(evm *EVM, callContext *CallContext, availableGas mdgas.MdG
  
  	transfersValue := !callContext.Stack.back(2).IsZero()
  	if transfersValue {
@@ -502,8 +579,12 @@ index f08e7de..64a3587 100644
  	if err != nil {
  		return mdgas.MdGasCost{}, transfersValue, err
  	}
-@@ -553,7 +553,7 @@ func statefulGasCall(evm *EVM, callContext *CallContext, gas mdgas.MdGasCost, av
- 				gas.State += params.StateGasNewAccount
+@@ -550,10 +555,10 @@ func statefulGasCall(evm *EVM, callContext *CallContext, gas mdgas.MdGasCost, av
+ 		}
+ 		if empty {
+ 			if rules.IsAmsterdam {
+-				gas.State += params.StateGasNewAccount
++				gas.State += int64(evm.StateGas(params.StateBytesNewAccount))
  				callContext.newAccountCharged = true
  			} else {
 -				accountGas = params.CallNewAccountGas
@@ -511,7 +592,7 @@ index f08e7de..64a3587 100644
  			}
  		}
  	} else {
-@@ -566,7 +566,7 @@ func statefulGasCall(evm *EVM, callContext *CallContext, gas mdgas.MdGasCost, av
+@@ -566,7 +571,7 @@ func statefulGasCall(evm *EVM, callContext *CallContext, gas mdgas.MdGasCost, av
  		if !exists {
  			// note this doesn't need updating for amsterdam since
  			// this branch is only for paths before spurious dragon
@@ -520,7 +601,7 @@ index f08e7de..64a3587 100644
  		}
  	}
  
-@@ -602,7 +602,7 @@ func statefulGasCallCode(evm *EVM, callContext *CallContext, gas mdgas.MdGasCost
+@@ -602,7 +607,7 @@ func statefulGasCallCode(evm *EVM, callContext *CallContext, gas mdgas.MdGasCost
  }
  
  func statelessGasCallCode(evm *EVM, callContext *CallContext, availableGas mdgas.MdGas, memorySize uint64, withCallGasCalc bool) (mdgas.MdGasCost, bool, error) {
@@ -529,7 +610,7 @@ index f08e7de..64a3587 100644
  	if err != nil {
  		return mdgas.MdGasCost{}, false, err
  	}
-@@ -611,7 +611,7 @@ func statelessGasCallCode(evm *EVM, callContext *CallContext, availableGas mdgas
+@@ -611,7 +616,7 @@ func statelessGasCallCode(evm *EVM, callContext *CallContext, availableGas mdgas
  		overflow bool
  	)
  	if !callContext.Stack.back(2).IsZero() {
@@ -538,7 +619,7 @@ index f08e7de..64a3587 100644
  	}
  
  	if gas.Execution, overflow = math.SafeAdd(gas.Execution, memoryGas); overflow {
-@@ -655,7 +655,7 @@ func statefulGasDelegateCall(evm *EVM, callContext *CallContext, gas mdgas.MdGas
+@@ -655,7 +660,7 @@ func statefulGasDelegateCall(evm *EVM, callContext *CallContext, gas mdgas.MdGas
  }
  
  func statelessGasDelegateCall(evm *EVM, callContext *CallContext, availableGas mdgas.MdGas, memorySize uint64, withCallGasCalc bool) (mdgas.MdGasCost, bool, error) {
@@ -547,7 +628,7 @@ index f08e7de..64a3587 100644
  	if err != nil {
  		return mdgas.MdGasCost{}, false, err
  	}
-@@ -706,7 +706,7 @@ func statefulGasStaticCall(evm *EVM, callContext *CallContext, gas mdgas.MdGasCo
+@@ -706,7 +711,7 @@ func statefulGasStaticCall(evm *EVM, callContext *CallContext, gas mdgas.MdGasCo
  }
  
  func statelessGasStaticCall(evm *EVM, callContext *CallContext, availableGas mdgas.MdGas, memorySize uint64, withCallGasCalc bool) (mdgas.MdGasCost, bool, error) {
@@ -556,7 +637,7 @@ index f08e7de..64a3587 100644
  	if err != nil {
  		return mdgas.MdGasCost{}, false, err
  	}
-@@ -763,7 +763,7 @@ func gasSelfdestruct(evm *EVM, callContext *CallContext, availableGas mdgas.MdGa
+@@ -763,7 +768,7 @@ func gasSelfdestruct(evm *EVM, callContext *CallContext, availableGas mdgas.MdGa
  				return mdgas.MdGasCost{}, err
  			}
  			if empty && !balance.IsZero() {
@@ -565,7 +646,7 @@ index f08e7de..64a3587 100644
  			}
  		} else {
  			exist, err := evm.IntraBlockState().Exist(address)
-@@ -773,7 +773,7 @@ func gasSelfdestruct(evm *EVM, callContext *CallContext, availableGas mdgas.MdGa
+@@ -773,7 +778,7 @@ func gasSelfdestruct(evm *EVM, callContext *CallContext, availableGas mdgas.MdGa
  			// Exist() reads account state for gas calculation — record for BAL.
  			evm.IntraBlockState().MarkAddressAccess(address, false)
  			if !exist {
@@ -574,6 +655,28 @@ index f08e7de..64a3587 100644
  			}
  		}
  	}
+diff --git a/execution/vm/instructions.go b/execution/vm/instructions.go
+index 4649182..a11c8c9 100644
+--- a/execution/vm/instructions.go
++++ b/execution/vm/instructions.go
+@@ -1066,7 +1066,7 @@ func execCreate(pc uint64, evm *EVM, scope *CallContext, value uint256.Int, inpu
+ 	if forwarded {
+ 		scope.restoreChildGas(returnGas, evm.config.Tracer)
+ 		if suberr != nil && preparation.chargeNewAccount {
+-			scope.refillStateGas(params.StateGasNewAccount, evm.config.Tracer, tracing.GasChangeRefundAccountCreation)
++			scope.refillStateGas(evm.StateGas(params.StateBytesNewAccount), evm.config.Tracer, tracing.GasChangeRefundAccountCreation)
+ 		} else if suberr == nil {
+ 			scope.mergeChildStateGas(childGasUsed.StateSpill, evm.config.Tracer)
+ 		}
+@@ -1149,7 +1149,7 @@ func opCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
+ 		if err == nil {
+ 			scope.mergeChildStateGas(childGasUsage.StateSpill, evm.config.Tracer)
+ 		} else if scope.newAccountCharged {
+-			scope.refillStateGas(params.StateGasNewAccount, evm.config.Tracer, tracing.GasChangeRefundAccountCreation)
++			scope.refillStateGas(evm.StateGas(params.StateBytesNewAccount), evm.config.Tracer, tracing.GasChangeRefundAccountCreation)
+ 		}
+ 	}
+ 	scope.Contract.selfBalanceCached = false
 diff --git a/execution/vm/interpreter.go b/execution/vm/interpreter.go
 index 5968f9e..93ebb15 100644
 --- a/execution/vm/interpreter.go
@@ -631,12 +734,22 @@ index 09909a9..adff702 100644
  	frontierInstructionSet         = newFrontierInstructionSet()
  	homesteadInstructionSet        = newHomesteadInstructionSet()
 diff --git a/execution/vm/operations_acl.go b/execution/vm/operations_acl.go
-index a47770c..c6b0936 100644
+index a47770c..01cb256 100644
 --- a/execution/vm/operations_acl.go
 +++ b/execution/vm/operations_acl.go
-@@ -50,9 +50,10 @@ func makeGasSStoreFunc(clearingRefund uint64) gasFunc {
+@@ -44,15 +44,16 @@ func makeGasSStoreFunc(clearingRefund uint64) gasFunc {
+ 		}
+ 		var coldAccess, writeCreate, writeExisting, clearRefund, stateCreate uint64
+ 		if rules.IsAmsterdam {
+-			coldAccess = params.ColdStorageAccessCostEIP8038
+-			writeCreate = params.StorageWriteCostEIP8038
+-			writeExisting = params.StorageWriteCostEIP8038
++			coldAccess = evm.GasSchedule.GetOr(GasKeySloadCold, params.ColdStorageAccessCostEIP8038)
++			writeCreate = evm.GasSchedule.GetOr(GasKeySstoreWrite, params.StorageWriteCostEIP8038)
++			writeExisting = writeCreate
  			clearRefund = params.SstoreClearsScheduleRefundEIP8038
- 			stateCreate = params.StateGasPerStorageSet
+-			stateCreate = params.StateGasPerStorageSet
++			stateCreate = evm.StateGas(params.StateBytesPerStorageSet)
  		} else {
 -			coldAccess = params.SstoreColdAccessEIP2929
 -			writeCreate = params.SstoreWriteCreateEIP2929
@@ -714,9 +827,14 @@ index a47770c..c6b0936 100644
  			if scopeGas.Execution < gas.Execution {
  				return mdgas.MdGasCost{}, ErrOutOfGas
  			}
-@@ -292,7 +293,7 @@ func makeSelfdestructGasFn(refundsEnabled bool) gasFunc {
- 				gas.Execution += params.AccountWriteCostEIP8038
- 				gas.State = params.StateGasNewAccount
+@@ -289,10 +290,10 @@ func makeSelfdestructGasFn(refundsEnabled bool) gasFunc {
+ 		evm.IntraBlockState().MarkAddressAccess(address, false)
+ 		if empty && !balance.IsZero() {
+ 			if evm.chainRules.IsAmsterdam {
+-				gas.Execution += params.AccountWriteCostEIP8038
+-				gas.State = params.StateGasNewAccount
++				gas.Execution += evm.GasSchedule.GetOr(GasKeyCreateBySelfDestruct, params.AccountWriteCostEIP8038)
++				gas.State = int64(evm.StateGas(params.StateBytesNewAccount))
  			} else {
 -				gas.Execution += params.CreateBySelfdestructGas
 +				gas.Execution += evm.GasSchedule.GetOr(GasKeyCreateBySelfDestruct, params.CreateBySelfdestructGas)

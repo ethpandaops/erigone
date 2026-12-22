@@ -46,11 +46,13 @@ func (g *GasSchedule) GetOr(key string, defaultVal uint64) uint64 {
 // - Storage modification costs (EIP-2200)
 // - Memory/copy operations
 // - Contract creation costs
+// - State creation costs (EIP-8037)
 const (
 	GasKeySloadCold            = "SLOAD_COLD"
 	GasKeySloadWarm            = "SLOAD_WARM"
 	GasKeySstoreSet            = "SSTORE_SET"
 	GasKeySstoreReset          = "SSTORE_RESET"
+	GasKeySstoreWrite          = "SSTORE_WRITE" // from Amsterdam, instead of SSTORE_SET and SSTORE_RESET
 	GasKeyCallCold             = "CALL_COLD"
 	GasKeyCallWarm             = "CALL_WARM"
 	GasKeyCallValueXfer        = "CALL_VALUE_XFER"
@@ -65,4 +67,5 @@ const (
 	GasKeyCreateBySelfDestruct = "CREATE_BY_SELFDESTRUCT"
 	GasKeyInitCodeWord         = "INIT_CODE_WORD"
 	GasKeyCreateData           = "CREATE_DATA"
+	GasKeyStateByte            = "STATE_BYTE" // from Amsterdam: state gas per byte of new state (EIP-8037)
 )

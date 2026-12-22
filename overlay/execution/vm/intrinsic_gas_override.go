@@ -27,6 +27,8 @@ import (
 const (
 	GasKeyTxBase           = "TX_BASE"
 	GasKeyTxCreateBase     = "TX_CREATE_BASE"
+	GasKeyTxCall           = "TX_CALL"
+	GasKeyTxValue          = "TX_VALUE"
 	GasKeyTxDataZero       = "TX_DATA_ZERO"
 	GasKeyTxDataNonZero    = "TX_DATA_NONZERO"
 	GasKeyTxAccessListAddr = "TX_ACCESS_LIST_ADDR"
@@ -43,7 +45,7 @@ func (g *GasSchedule) HasIntrinsicOverrides() bool {
 	}
 
 	for _, key := range []string{
-		GasKeyTxBase, GasKeyTxCreateBase, GasKeyTxDataZero, GasKeyTxDataNonZero,
+		GasKeyTxBase, GasKeyTxCreateBase, GasKeyTxCall, GasKeyTxValue, GasKeyTxDataZero, GasKeyTxDataNonZero,
 		GasKeyTxAccessListAddr, GasKeyTxAccessListKey, GasKeyTxInitCodeWord,
 		GasKeyTxFloorPerToken, GasKeyTxAuthCost,
 	} {
@@ -65,14 +67,45 @@ func intrinsicToWordSize(size uint64) uint64 {
 	return (size + 31) / 32
 }
 
+// intrinsicDefaults is what a fork charges for the parts of intrinsic gas that Amsterdam repriced.
+type intrinsicDefaults struct {
+	base, createBase, call, value       uint64
+	accessListAddr, accessListKey, auth uint64
+	floorPerToken                       uint64
+}
+
+var (
+	pragueIntrinsic = intrinsicDefaults{
+		base:           params.TxGas,
+		createBase:     params.TxGasContractCreation,
+		accessListAddr: params.TxAccessListAddressGas,
+		accessListKey:  params.TxAccessListStorageKeyGas,
+		auth:           params.PerEmptyAccountCost,
+		floorPerToken:  params.TxTotalCostFloorPerToken,
+	}
+
+	// EIP-2780, EIP-7976, EIP-8037 and EIP-8038. The v3.3.10 params do not have these.
+	amsterdamIntrinsic = intrinsicDefaults{
+		base:           12_000,
+		createBase:     24_000,
+		call:           3_000,
+		value:          6_000,
+		accessListAddr: 2_900,
+		accessListKey:  2_000,
+		auth:           7_816,
+		floorPerToken:  16,
+	}
+)
+
 // CalcCustomIntrinsicGas recalculates intrinsic gas using GasSchedule overrides.
 //
-// Mirrors fixedgas.CalcIntrinsicGas logic line-for-line. We duplicate rather
+// Mirrors erigon's intrinsic gas calculation (mdgas.CalcIntrinsicGas). We duplicate rather
 // than patch the original because patching would require changing the function
-// signature and updating all callers (5+ files) on every rebase. The intrinsic
-// gas formula is very stable (~5 additive changes in 10 years), so drift risk
-// is low. If upstream adds new intrinsic gas components, update this function
-// to match.
+// signature and updating all callers (5+ files) on every rebase. If upstream adds new
+// intrinsic gas components, update this function to match.
+//
+// GasKeyTxCall and GasKeyTxValue are what a transaction pays for calling an account other than
+// its sender, and for sending it value. They are 0 before Amsterdam.
 //
 // Only called when HasIntrinsicOverrides() is true.
 func CalcCustomIntrinsicGas(
@@ -82,116 +115,86 @@ func CalcCustomIntrinsicGas(
 	isContractCreation bool,
 	isEIP2, isEIP2028, isEIP3860, isEIP7623 bool,
 	authorizationsLen uint64,
-) (gas uint64, floorGas7623 uint64) {
-	// Set the starting gas for the raw transaction
-	if isContractCreation && isEIP2 {
-		gas = schedule.GetOr(GasKeyTxCreateBase, params.TxGasContractCreation)
-	} else {
-		gas = schedule.GetOr(GasKeyTxBase, params.TxGas)
+	isSelfTransfer, hasValue, isAmsterdam bool,
+) (gas uint64, floorGas uint64) {
+	defaults := pragueIntrinsic
+	if isAmsterdam {
+		defaults = amsterdamIntrinsic
 	}
 
-	floorGas7623 = schedule.GetOr(GasKeyTxBase, params.TxGas)
+	overflowed := false
+	mul := func(x, y uint64) uint64 {
+		product, overflow := math.SafeMul(x, y)
+		overflowed = overflowed || overflow
 
-	// Bump the required gas by the amount of transactional data
+		return product
+	}
+	add := func(x, y uint64) uint64 {
+		sum, overflow := math.SafeAdd(x, y)
+		overflowed = overflowed || overflow
+
+		return sum
+	}
+
+	gas = schedule.GetOr(GasKeyTxBase, defaults.base)
+	floorGas = gas
+
+	switch {
+	case isContractCreation && isEIP2:
+		gas = schedule.GetOr(GasKeyTxCreateBase, defaults.createBase)
+		if isAmsterdam {
+			floorGas = gas
+		}
+	case !isContractCreation && !isSelfTransfer:
+		gas = add(gas, schedule.GetOr(GasKeyTxCall, defaults.call))
+		if hasValue {
+			gas = add(gas, schedule.GetOr(GasKeyTxValue, defaults.value))
+		}
+
+		floorGas = gas
+	}
+
 	dataLen := uint64(len(data))
-	if dataLen > 0 {
-		// Zero and non-zero bytes are priced differently
-		var nz uint64
-		for _, b := range data {
-			if b != 0 {
-				nz++
-			}
-		}
 
-		// Make sure we don't exceed uint64 for all data combinations
-		nonZeroGas := schedule.GetOr(GasKeyTxDataNonZero, params.TxDataNonZeroGasFrontier)
-		if isEIP2028 {
-			nonZeroGas = schedule.GetOr(GasKeyTxDataNonZero, params.TxDataNonZeroGasEIP2028)
-		}
-
-		product, overflow := math.SafeMul(nz, nonZeroGas)
-		if overflow {
-			return 0, 0
-		}
-
-		gas, overflow = math.SafeAdd(gas, product)
-		if overflow {
-			return 0, 0
-		}
-
-		z := dataLen - nz
-
-		product, overflow = math.SafeMul(z, schedule.GetOr(GasKeyTxDataZero, params.TxDataZeroGas))
-		if overflow {
-			return 0, 0
-		}
-
-		gas, overflow = math.SafeAdd(gas, product)
-		if overflow {
-			return 0, 0
-		}
-
-		if isContractCreation && isEIP3860 {
-			numWords := intrinsicToWordSize(dataLen)
-
-			product, overflow = math.SafeMul(numWords, schedule.GetOr(GasKeyTxInitCodeWord, params.InitCodeWordGas))
-			if overflow {
-				return 0, 0
-			}
-
-			gas, overflow = math.SafeAdd(gas, product)
-			if overflow {
-				return 0, 0
-			}
-		}
-
-		if isEIP7623 {
-			tokenLen := dataLen + 3*nz
-
-			dataGas, overflow := math.SafeMul(tokenLen, schedule.GetOr(GasKeyTxFloorPerToken, params.TxTotalCostFloorPerToken))
-			if overflow {
-				return 0, 0
-			}
-
-			floorGas7623, overflow = math.SafeAdd(floorGas7623, dataGas)
-			if overflow {
-				return 0, 0
-			}
+	var nz uint64
+	for _, b := range data {
+		if b != 0 {
+			nz++
 		}
 	}
 
-	if accessListLen > 0 {
-		product, overflow := math.SafeMul(accessListLen, schedule.GetOr(GasKeyTxAccessListAddr, params.TxAccessListAddressGas))
-		if overflow {
-			return 0, 0
-		}
-
-		gas, overflow = math.SafeAdd(gas, product)
-		if overflow {
-			return 0, 0
-		}
-
-		product, overflow = math.SafeMul(storageKeysLen, schedule.GetOr(GasKeyTxAccessListKey, params.TxAccessListStorageKeyGas))
-		if overflow {
-			return 0, 0
-		}
-
-		gas, overflow = math.SafeAdd(gas, product)
-		if overflow {
-			return 0, 0
-		}
+	nonZeroGas := params.TxDataNonZeroGasFrontier
+	if isEIP2028 {
+		nonZeroGas = params.TxDataNonZeroGasEIP2028
 	}
 
-	// Add the cost of authorizations
-	product, overflow := math.SafeMul(authorizationsLen, schedule.GetOr(GasKeyTxAuthCost, params.PerEmptyAccountCost))
-	if overflow {
+	gas = add(gas, mul(nz, schedule.GetOr(GasKeyTxDataNonZero, nonZeroGas)))
+	gas = add(gas, mul(dataLen-nz, schedule.GetOr(GasKeyTxDataZero, params.TxDataZeroGas)))
+
+	if isContractCreation && isEIP3860 {
+		gas = add(gas, mul(intrinsicToWordSize(dataLen), schedule.GetOr(GasKeyTxInitCodeWord, params.InitCodeWordGas)))
+	}
+
+	gas = add(gas, mul(accessListLen, schedule.GetOr(GasKeyTxAccessListAddr, defaults.accessListAddr)))
+	gas = add(gas, mul(storageKeysLen, schedule.GetOr(GasKeyTxAccessListKey, defaults.accessListKey)))
+	gas = add(gas, mul(authorizationsLen, schedule.GetOr(GasKeyTxAuthCost, defaults.auth)))
+
+	floorPerToken := schedule.GetOr(GasKeyTxFloorPerToken, defaults.floorPerToken)
+
+	switch {
+	case isAmsterdam:
+		// Every byte is 4 tokens (EIP-7976), and an access list pays for its bytes whether or not the
+		// floor applies (EIP-7981).
+		accessListGas := mul(4*floorPerToken, add(mul(accessListLen, 20), mul(storageKeysLen, 32)))
+		gas = add(gas, accessListGas)
+		floorGas = add(add(floorGas, accessListGas), mul(4*dataLen, floorPerToken))
+	case isEIP7623:
+		floorGas = add(floorGas, mul(dataLen+3*nz, floorPerToken))
+	}
+
+	if overflowed {
 		return 0, 0
 	}
 
-	gas, overflow = math.SafeAdd(gas, product)
-	if overflow {
-		return 0, 0
-	}
-
-	return gas, floorGas7623
+	return gas, floorGas
 }

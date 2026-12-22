@@ -25,9 +25,12 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol"
+	erigonstate "github.com/erigontech/erigon/execution/state"
 	erigontypes "github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/execution/vm/evmtypes"
 	"github.com/erigontech/erigon/rpc/transactions"
 )
 
@@ -43,6 +46,24 @@ type BlockGasSummary struct {
 	GasUsed          uint64 `json:"gasUsed"`
 	GasLimit         uint64 `json:"gasLimit"`
 	WouldExceedLimit bool   `json:"wouldExceedLimit"`
+
+	// ExecutionGasUsed and StateGasUsed are the block's two gas dimensions from Amsterdam (EIP-8037), before
+	// refunds (EIP-7778). GasUsed is then the larger of them, and before Amsterdam the sum of the receipts.
+	ExecutionGasUsed uint64 `json:"executionGasUsed,omitempty"`
+	StateGasUsed     uint64 `json:"stateGasUsed,omitempty"`
+}
+
+// add counts a transaction towards the block's gas.
+func (b *BlockGasSummary) add(result *executionResult) {
+	if !result.Amsterdam {
+		b.GasUsed += result.GasUsed
+
+		return
+	}
+
+	b.ExecutionGasUsed += result.BlockExecutionGas
+	b.StateGasUsed += result.BlockStateGas
+	b.GasUsed = max(b.ExecutionGasUsed, b.StateGasUsed)
 }
 
 // TxSummary summarizes gas impact for a single transaction.
@@ -108,6 +129,11 @@ type executionResult struct {
 	RevertCount  uint64      // Number of REVERT opcodes executed (includes nested calls)
 	OpcodeCount  uint64      // Total number of opcodes executed
 	CallErrors   []CallError // Errors from nested calls
+
+	Amsterdam         bool   // The transaction ran under Amsterdam rules
+	BlockExecutionGas uint64 // Its execution gas as the block counts it, from Amsterdam
+	BlockStateGas     uint64 // Its state gas as the block counts it, from Amsterdam
+	TopLevelGas       uint64 // Gas it paid outside its opcodes and intrinsic gas, from Amsterdam
 }
 
 // SimulateBlockGas re-executes a block with a custom gas schedule.
@@ -201,8 +227,8 @@ func (s *Service) SimulateBlockGas(
 		result.Transactions = append(result.Transactions, txSummary)
 
 		// Accumulate totals
-		result.Original.GasUsed += originalGas
-		result.Simulated.GasUsed += simulatedGas
+		result.Original.add(dualResult.Original)
+		result.Simulated.add(dualResult.Simulated)
 
 		// Aggregate opcode breakdown from both executions
 		for opcode, summary := range dualResult.OpcodeBreakdown {
@@ -221,6 +247,15 @@ func (s *Service) SimulateBlockGas(
 		intrinsic.SimulatedCount++
 		intrinsic.SimulatedGas += dualResult.Simulated.IntrinsicGas
 		result.OpcodeBreakdown["TX_INTRINSIC"] = intrinsic
+
+		if original, simulated := dualResult.Original.TopLevelGas, dualResult.Simulated.TopLevelGas; original > 0 || simulated > 0 {
+			runtime := result.OpcodeBreakdown["TX_RUNTIME"]
+			runtime.OriginalCount++
+			runtime.OriginalGas += original
+			runtime.SimulatedCount++
+			runtime.SimulatedGas += simulated
+			result.OpcodeBreakdown["TX_RUNTIME"] = runtime
+		}
 	}
 
 	// Check if gas would exceed limit
@@ -364,6 +399,7 @@ func (s *Service) executeTransactionDual(
 	originalResult.RevertCount = originalTracer.GetRevertCount()
 	originalResult.OpcodeCount = originalTracer.GetTotalOpcodeCount()
 	originalResult.CallErrors = originalTracer.GetCallErrors()
+	originalResult.TopLevelGas = originalTracer.GetTopLevelGas()
 
 	// Execute with custom JumpTable (simulated gas costs)
 	dbTx2, err := s.db.BeginTemporalRo(ctx)
@@ -382,6 +418,7 @@ func (s *Service) executeTransactionDual(
 	simulatedResult.RevertCount = simulatedTracer.GetRevertCount()
 	simulatedResult.OpcodeCount = simulatedTracer.GetTotalOpcodeCount()
 	simulatedResult.CallErrors = simulatedTracer.GetCallErrors()
+	simulatedResult.TopLevelGas = simulatedTracer.GetTopLevelGas()
 
 	// Combine opcode breakdowns from both tracers
 	opcodeBreakdown := combineOpcodeBreakdowns(originalTracer, simulatedTracer)
@@ -458,6 +495,21 @@ func (s *Service) executeSingleTransaction(
 		typedMsg.SetCheckNonce(false)
 	}
 
+	return s.simulateMessage(statedb, blockCtx, txCtx, msg, chainRules, execChainConfig, gasSchedule, tracer, maxGasLimit)
+}
+
+// simulateMessage runs a transaction on the state before it with the given gas schedule.
+func (s *Service) simulateMessage(
+	statedb *erigonstate.IntraBlockState,
+	blockCtx evmtypes.BlockContext,
+	txCtx evmtypes.TxContext,
+	msg protocol.Message,
+	chainRules *chain.Rules,
+	chainConfig *chain.Config,
+	gasSchedule *CustomGasSchedule,
+	tracer *SimulationTracer,
+	maxGasLimit bool,
+) (*executionResult, error) {
 	// Build VM config
 	vmConfig := vm.Config{
 		NoBaseFee: true,
@@ -477,7 +529,7 @@ func (s *Service) executeSingleTransaction(
 	}
 
 	// Create EVM
-	evm := vm.NewEVM(blockCtx, txCtx, statedb, execChainConfig, vmConfig)
+	evm := vm.NewEVM(blockCtx, txCtx, statedb, chainConfig, vmConfig)
 
 	// Set GasSchedule for dynamic gas overrides (patched gas functions read from this)
 	if gasSchedule != nil && gasSchedule.HasOverrides() {
@@ -489,9 +541,15 @@ func (s *Service) executeSingleTransaction(
 	// shows the true gas cost under the new pricing, without artificial OOG failures.
 	if maxGasLimit {
 		if typedMsg, ok := msg.(*erigontypes.Message); ok {
-			typedMsg.ChangeGas(0, header.GasLimit)
+			typedMsg.ChangeGas(0, blockCtx.GasLimit)
 			// Disable gas validation (EIP-7825 cap check) since this is a simulation.
 			typedMsg.SetCheckGas(false)
+		}
+
+		// From Amsterdam the cap holds for execution gas alone. erigon v3.7 has no way to lift it, and no
+		// network on Amsterdam.
+		if m, ok := msg.(interface{ SetSkipExecutionGasCap(bool) }); ok {
+			m.SetSkipExecutionGasCap(true)
 		}
 	}
 
@@ -509,8 +567,7 @@ func (s *Service) executeSingleTransaction(
 	}
 
 	// Calculate intrinsic gas
-	txn := block.Transactions()[txIndex]
-	intrinsicGas := calcIntrinsicGasForTx(txn, chainRules, gasSchedule)
+	intrinsicGas := calcIntrinsicGas(msg, chainRules, gasSchedule)
 
 	result := &executionResult{
 		Status:       status,
@@ -521,6 +578,15 @@ func (s *Service) executeSingleTransaction(
 	if execResult != nil {
 		result.GasUsed = execResult.ReceiptGasUsed
 		result.Err = execResult.Err
+	}
+
+	if chainRules.IsAmsterdam {
+		result.Amsterdam = true
+
+		if execResult != nil {
+			result.BlockExecutionGas = execResult.BlockExecutionGasUsed
+			result.BlockStateGas = execResult.BlockStateGasUsed
+		}
 	}
 
 	return result, nil

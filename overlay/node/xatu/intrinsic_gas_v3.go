@@ -32,6 +32,7 @@ func calcIntrinsicGasForTx(txn erigontypes.Transaction, chainRules *chain.Rules,
 				vmSchedule, txn.GetData(), accessListLen, storageKeysLen,
 				txn.GetTo() == nil, chainRules.IsHomestead, chainRules.IsIstanbul,
 				chainRules.IsShanghai, chainRules.IsPrague, 0,
+				true, false, false, // no charge for the recipient, as in the EVM patch
 			)
 		}
 	}

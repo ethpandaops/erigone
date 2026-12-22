@@ -124,6 +124,11 @@ type StructLogTracer struct {
 
 	// rootPrecompile is the transaction's own call when it is sent straight to a precompile.
 	rootPrecompile *execution.PrecompileCall
+
+	// amsterdam is set when the EVM runs Amsterdam rules.
+	amsterdam bool
+
+	topLevel topLevelGas
 }
 
 // NewStructLogTracer creates a new structlog tracer.
@@ -326,7 +331,7 @@ func (t *StructLogTracer) captureOpcode(pc uint64, opcode byte, gas mdgas.MdGas,
 	t.setPending(depth, logIdx, currentGas)
 
 	if stateCost != 0 && err == nil {
-		t.recordStateGas(op, logIdx, stateCost, scope)
+		t.stateGas.charge(op, logIdx, stateCost, scope)
 	}
 
 	t.lastCallIdx = -1
@@ -342,27 +347,6 @@ func (t *StructLogTracer) captureOpcode(pc uint64, opcode byte, gas mdgas.MdGas,
 			depth:    depth,
 		})
 	}
-}
-
-// recordStateGas records the state gas the opcode at logIdx charged, or refilled when cost is negative.
-// Only SSTORE refills state gas itself: it clears a slot the transaction created.
-func (t *StructLogTracer) recordStateGas(op vm.OpCode, logIdx int, cost int64, scope tracing.OpContext) {
-	if op != vm.SSTORE {
-		t.stateGas.add(stateGasEntry{log: logIdx, amount: cost})
-
-		return
-	}
-
-	stack := scope.StackData()
-	slot := storageSlot{address: scope.Address(), key: stack[len(stack)-1]}
-
-	if cost < 0 {
-		t.stateGas.refillSlot(slot, cost)
-
-		return
-	}
-
-	t.stateGas.add(stateGasEntry{log: logIdx, slot: &slot, amount: cost})
 }
 
 // encodeReturnData encodes each return-data buffer once; it stays unchanged until the next call returns.
@@ -466,7 +450,7 @@ func (t *StructLogTracer) OnExit(depth int, output []byte, gasUsed uint64, err e
 func (t *StructLogTracer) captureExit(depth int, output []byte, gasUsed mdgas.MdGasUsage, err error, reverted bool) {
 	t.lastCallIdx = -1
 
-	t.stateGas.exit(gasUsed.State, reverted)
+	rootDeposit := t.stateGas.exit(gasUsed.State, reverted)
 
 	if depth != 0 {
 		if t.pendingPrecompile >= 0 {
@@ -484,6 +468,8 @@ func (t *StructLogTracer) captureExit(depth int, output []byte, gasUsed mdgas.Md
 		t.rootPrecompile.GasUsed = gasUsed.Execution
 	}
 
+	t.topLevel.exit(output, rootDeposit, err)
+
 	t.output = make([]byte, len(output))
 	copy(t.output, output)
 	t.err = err
@@ -499,6 +485,16 @@ func (t *StructLogTracer) GetTraceTransaction() *execution.TraceTransaction {
 		PrecompilesTraced: true,
 		RootPrecompile:    t.rootPrecompile,
 		Structlogs:        t.logs,
+	}
+
+	if t.amsterdam {
+		trace.Amsterdam = true
+		trace.TopLevelGas = t.topLevel.total
+		trace.TopLevelStateGas = t.topLevel.state
+
+		if t.rootPrecompile != nil && t.rootPrecompile.Success {
+			trace.TopLevelGas += t.rootPrecompile.GasUsed
+		}
 	}
 
 	if len(t.output) > 0 {
