@@ -243,6 +243,8 @@ var gasDescriptions = map[string]string{
 	// Intrinsic Gas (charged before EVM execution)
 	"TX_BASE":             "Base transaction cost (21,000 for regular transactions). Charged before EVM execution.",
 	"TX_CREATE_BASE":      "Base cost for contract creation transactions (53,000). Replaces TX_BASE for CREATE transactions.",
+	"TX_CALL":             "Cost of a transaction to an account other than its sender. Not charged before Glamsterdam (EIP-2780).",
+	"TX_VALUE":            "Cost of a transaction that sends value to another account. Not charged before Glamsterdam (EIP-2780).",
 	"TX_DATA_ZERO":        "Per zero byte of calldata (4 gas). Part of intrinsic gas, charged before EVM execution.",
 	"TX_DATA_NONZERO":     "Per non-zero byte of calldata (16 gas post-Istanbul). Part of intrinsic gas.",
 	"TX_ACCESS_LIST_ADDR": "Per address in EIP-2930 access list (2,400 gas). Berlin+.",
@@ -361,6 +363,8 @@ func GasScheduleForRules(rules *chain.Rules) *CustomGasSchedule {
 	// Intrinsic gas defaults
 	schedule.Overrides[vm.GasKeyTxBase] = params.TxGas
 	schedule.Overrides[vm.GasKeyTxCreateBase] = params.TxGasContractCreation
+	schedule.Overrides[vm.GasKeyTxCall] = 0
+	schedule.Overrides[vm.GasKeyTxValue] = 0
 	schedule.Overrides[vm.GasKeyTxDataZero] = params.TxDataZeroGas
 	if rules.IsIstanbul {
 		schedule.Overrides[vm.GasKeyTxDataNonZero] = params.TxDataNonZeroGasEIP2028

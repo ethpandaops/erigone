@@ -539,7 +539,9 @@ func TestGasScheduleFollowsFork(t *testing.T) {
 
 		_, listedBefore := before[key]
 		_, listedAfter := after[key]
-		require.Equal(t, [2]bool{want[0] != 0, want[1] != 0}, [2]bool{listedBefore, listedAfter}, key)
+		// The two charges EIP-2780 adds are listed at 0 before the fork, where a schedule can price them too.
+		addedCharge := key == vm.GasKeyTxCall || key == vm.GasKeyTxValue
+		require.Equal(t, [2]bool{want[0] != 0 || addedCharge, want[1] != 0}, [2]bool{listedBefore, listedAfter}, key)
 	}
 }
 
