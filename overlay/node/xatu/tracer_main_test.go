@@ -732,6 +732,7 @@ func (m *mockOpContext) CallValue() uint256.Int      { return m.value }
 func (m *mockOpContext) CallInput() []byte           { return m.input }
 func (m *mockOpContext) Code() []byte                { return m.code }
 func (m *mockOpContext) CodeHash() accounts.CodeHash { return m.hash }
+func (m *mockOpContext) RefundBeforeOpcode() uint64  { return 0 }
 
 // =============================================================================
 // OnOpcode Benchmarks - Tests the actual tracer implementation
