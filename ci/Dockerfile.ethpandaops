@@ -41,6 +41,9 @@ ARG TARGETARCH \
 
 SHELL ["/bin/bash", "-c"]
 
+## The golang image sets GOTOOLCHAIN=local, which stops the build when a patch target's go.mod needs a newer Go:
+ENV GOTOOLCHAIN=auto
+
 WORKDIR /erigon
 
 ## Copy all content of helpers:
