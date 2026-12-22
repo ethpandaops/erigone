@@ -489,13 +489,13 @@ func TestSimulationOverridesAmsterdamPrices(t *testing.T) {
 
 // TestSimulationStopsWithItsContext runs a loop that costs nothing, which only the context can end.
 func TestSimulationStopsWithItsContext(t *testing.T) {
-	doc := readAmsterdamReplays(t)["0x2cd61671"].hoodiReplay
-	contract := *newAmsterdamReplaySource(t, &doc).txn.GetTo()
+	doc := &readAmsterdamReplays(t)["0x2cd61671"].hoodiReplay
+	contract := *newAmsterdamReplaySource(t, doc).txn.GetTo()
 
 	account := doc.Prestate[contract]
 	account.Code = []byte{byte(vm.JUMPDEST), byte(vm.PUSH0), byte(vm.JUMP)}
 	doc.Prestate[contract] = account
-	src := newAmsterdamReplaySource(t, &doc)
+	src := newAmsterdamReplaySource(t, doc)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
