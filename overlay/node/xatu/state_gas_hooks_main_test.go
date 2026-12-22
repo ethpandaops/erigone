@@ -194,7 +194,7 @@ func TestStateGasByOpcode(t *testing.T) {
 				doc := signedReplay(t, erigontypes.GenesisAlloc{
 					root:  {Balance: big.NewInt(100), Code: append(tt.root, stop)},
 					child: {Balance: big.NewInt(0), Code: append(tt.child, stop)},
-				}, erigontypes.CommonTx{GasLimit: gasLimit, To: &root})
+				}, &erigontypes.DynamicFeeTransaction{CommonTx: erigontypes.CommonTx{GasLimit: gasLimit, To: &root}})
 
 				src := newAmsterdamReplaySource(t, doc)
 				rows := extractReplayRows(t, src, src.txn, doc)
@@ -212,7 +212,7 @@ func TestStateGasByOpcode(t *testing.T) {
 }
 
 // signedReplay is a transaction of ours on top of prestate, in a Hoodi block.
-func signedReplay(t *testing.T, prestate erigontypes.GenesisAlloc, tx erigontypes.CommonTx) *hoodiReplay {
+func signedReplay(t *testing.T, prestate erigontypes.GenesisAlloc, tx *erigontypes.DynamicFeeTransaction) *hoodiReplay {
 	t.Helper()
 
 	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
@@ -223,11 +223,9 @@ func signedReplay(t *testing.T, prestate erigontypes.GenesisAlloc, tx erigontype
 	doc.Prestate[crypto.PubkeyToAddress(key.PublicKey)] = erigontypes.GenesisAccount{Balance: big.NewInt(1e18)}
 
 	signer := erigontypes.MakeSigner(chainspec.Hoodi.Config, doc.Header.Number.Uint64(), doc.Header.Time)
-	txn, err := erigontypes.SignTx(&erigontypes.DynamicFeeTransaction{
-		CommonTx: tx,
-		ChainID:  *uint256.MustFromBig(chainspec.Hoodi.Config.ChainID.ToBig()),
-		FeeCap:   *doc.Header.BaseFee,
-	}, *signer, key)
+	tx.ChainID = *uint256.MustFromBig(chainspec.Hoodi.Config.ChainID.ToBig())
+	tx.FeeCap = *doc.Header.BaseFee
+	txn, err := erigontypes.SignTx(tx, *signer, key)
 	require.NoError(t, err)
 
 	var raw hexBuffer
@@ -246,13 +244,13 @@ func TestFailedTransactionGasMatchesChain(t *testing.T) {
 	outOfGas := []byte{byte(vm.PUSH4), 0xff, 0xff, 0xff, 0xff, byte(vm.MLOAD)}
 	revert := []byte{byte(vm.PUSH2), 0xff, 0xff, byte(vm.MLOAD), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.REVERT)}
 
-	for name, tx := range map[string]erigontypes.CommonTx{
-		"creation out of gas, its account paid from gas left":      {GasLimit: 1_000_000, Data: outOfGas},
-		"creation out of gas, its account paid from the reservoir": {GasLimit: 1<<24 + 1_000_000, Data: outOfGas},
-		"creation out of gas, its account paid from both":          {GasLimit: 1<<24 + 100_000, Data: outOfGas},
-		"creation that reverts":                                    {GasLimit: 1_000_000, Data: revert},
-		"creation out of gas before it starts":                     {GasLimit: 150_000, Data: outOfGas},
-		"transfer to a new account out of gas":                     {GasLimit: 150_000, To: &empty, Value: *uint256.NewInt(1)},
+	for name, tx := range map[string]*erigontypes.DynamicFeeTransaction{
+		"creation out of gas, its account paid from gas left":      {CommonTx: erigontypes.CommonTx{GasLimit: 1_000_000, Data: outOfGas}},
+		"creation out of gas, its account paid from the reservoir": {CommonTx: erigontypes.CommonTx{GasLimit: 1<<24 + 1_000_000, Data: outOfGas}},
+		"creation out of gas, its account paid from both":          {CommonTx: erigontypes.CommonTx{GasLimit: 1<<24 + 100_000, Data: outOfGas}},
+		"creation that reverts":                                    {CommonTx: erigontypes.CommonTx{GasLimit: 1_000_000, Data: revert}},
+		"creation out of gas before it starts":                     {CommonTx: erigontypes.CommonTx{GasLimit: 150_000, Data: outOfGas}},
+		"transfer to a new account out of gas":                     {CommonTx: erigontypes.CommonTx{GasLimit: 150_000, To: &empty, Value: *uint256.NewInt(1)}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			doc := signedReplay(t, erigontypes.GenesisAlloc{}, tx)
