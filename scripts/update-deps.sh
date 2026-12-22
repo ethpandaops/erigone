@@ -10,7 +10,7 @@ fi
 
 echo "Adding erigone-specific dependencies..."
 
-go get github.com/ethpandaops/execution-processor@v0.7.4
+go get github.com/ethpandaops/execution-processor@v0.7.5-0.20261222140835-e0f57cca1ee5
 go get github.com/creasty/defaults@v1.8.0
 go get github.com/redis/go-redis/v9@v9.17.2
 go get github.com/sirupsen/logrus@v1.9.3

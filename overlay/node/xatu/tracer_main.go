@@ -25,6 +25,7 @@ import (
 
 	"github.com/ethpandaops/execution-processor/pkg/ethereum/execution"
 
+	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -96,9 +97,16 @@ type StructLogTracer struct {
 	lastReturnDataHex *string
 
 	// pendingIdx tracks the index of the pending (last seen) log at each call depth.
-	// Used to compute GasUsed inline: GasUsed = pendingLog.Gas - currentLog.Gas
+	// Used to compute GasUsed inline, from the pendingGas the log started with.
 	// Index -1 means no pending log at that depth.
 	pendingIdx []int
+
+	// pendingGas is, for the pending log at each call depth, the gas its frame would have left
+	// without the state gas (EIP-8037) it used. Only execution gas lowers it.
+	pendingGas []uint64
+
+	// stateGas holds the transaction's state gas until GetTraceTransaction settles it onto the logs.
+	stateGas stateGas
 
 	// pendingCreates tracks CREATE/CREATE2 opcodes waiting for their result address.
 	// When execution returns to the CREATE's depth, the created address is on the stack.
@@ -130,15 +138,23 @@ func NewStructLogTracer(cfg StructLogConfig) *StructLogTracer {
 	}
 }
 
+// addStateGasHooks adds the hooks that report state gas, when erigon has them. They take precedence
+// over OnOpcode and OnExit.
+var addStateGasHooks = func(*StructLogTracer, *tracing.Hooks) {}
+
 // Hooks returns the tracing hooks for the EVM.
 func (t *StructLogTracer) Hooks() *tracing.Hooks {
-	return &tracing.Hooks{
+	hooks := &tracing.Hooks{
 		OnTxStart: t.OnTxStart,
 		OnTxEnd:   t.OnTxEnd,
 		OnEnter:   t.OnEnter,
 		OnExit:    t.OnExit,
 		OnOpcode:  t.OnOpcode,
 	}
+
+	addStateGasHooks(t, hooks)
+
+	return hooks
 }
 
 // OnTxStart is called when a transaction starts.
@@ -183,7 +199,13 @@ func isCreateOpcode(op vm.OpCode) bool {
 	return op == vm.CREATE || op == vm.CREATE2
 }
 
-// OnOpcode captures each EVM opcode execution.
+// OnOpcode captures each EVM opcode execution when erigon reports execution gas only.
+func (t *StructLogTracer) OnOpcode(pc uint64, opcode byte, gas, cost uint64, scope tracing.OpContext, rData []byte, depth int, err error) {
+	t.captureOpcode(pc, opcode, mdgas.MdGas{Execution: gas}, cost, 0, scope, rData, depth, err)
+}
+
+// captureOpcode captures each EVM opcode execution. stateCost is the state gas the opcode charges, or
+// refills when negative.
 //
 // OPTIMIZATION: Conditional stack capture
 // Before: Full stack captured for every opcode (~52 allocs for 10-item stack)
@@ -200,11 +222,12 @@ func isCreateOpcode(op vm.OpCode) bool {
 // GasCost is used as fallback since we cannot compute across call boundaries.
 //
 // Performance improvement: ~17x faster per opcode, ~99% fewer allocations.
-func (t *StructLogTracer) OnOpcode(pc uint64, opcode byte, gas, cost uint64, scope tracing.OpContext, rData []byte, depth int, err error) {
+func (t *StructLogTracer) captureOpcode(pc uint64, opcode byte, gas mdgas.MdGas, cost uint64, stateCost int64, scope tracing.OpContext, rData []byte, depth int, err error) {
 	op := vm.OpCode(opcode)
 
 	// Compute GasUsed for the pending log at this depth before adding new log.
-	t.updatePendingGasUsed(depth, gas)
+	currentGas := gas.Total() + uint64(t.stateGas.used)
+	t.updatePendingGasUsed(depth, currentGas)
 
 	// Resolve any pending CREATEs that have completed.
 	// When execution returns to the CREATE's depth (or lower), the created address
@@ -214,7 +237,7 @@ func (t *StructLogTracer) OnOpcode(pc uint64, opcode byte, gas, cost uint64, sco
 	log := execution.StructLog{
 		PC:      uint32(pc),
 		Op:      opcodeStrings[opcode], // O(1) array lookup vs map lookup
-		Gas:     gas,
+		Gas:     gas.Execution,
 		GasCost: cost,
 		GasUsed: cost, // Default to GasCost; updated by next opcode at same depth
 		Depth:   uint64(depth),
@@ -300,7 +323,11 @@ func (t *StructLogTracer) OnOpcode(pc uint64, opcode byte, gas, cost uint64, sco
 	// Track this log as pending at current depth for GasUsed computation.
 	logIdx := len(t.logs)
 	t.logs = append(t.logs, log)
-	t.setPendingIdx(depth, logIdx)
+	t.setPending(depth, logIdx, currentGas)
+
+	if stateCost != 0 && err == nil {
+		t.recordStateGas(op, logIdx, stateCost, scope)
+	}
 
 	t.lastCallIdx = -1
 	if isCallOpcode(op) {
@@ -317,6 +344,27 @@ func (t *StructLogTracer) OnOpcode(pc uint64, opcode byte, gas, cost uint64, sco
 	}
 }
 
+// recordStateGas records the state gas the opcode at logIdx charged, or refilled when cost is negative.
+// Only SSTORE refills state gas itself: it clears a slot the transaction created.
+func (t *StructLogTracer) recordStateGas(op vm.OpCode, logIdx int, cost int64, scope tracing.OpContext) {
+	if op != vm.SSTORE {
+		t.stateGas.add(stateGasEntry{log: logIdx, amount: cost})
+
+		return
+	}
+
+	stack := scope.StackData()
+	slot := storageSlot{address: scope.Address(), key: stack[len(stack)-1]}
+
+	if cost < 0 {
+		t.stateGas.refillSlot(slot, cost)
+
+		return
+	}
+
+	t.stateGas.add(stateGasEntry{log: logIdx, slot: &slot, amount: cost})
+}
+
 // encodeReturnData encodes each return-data buffer once; it stays unchanged until the next call returns.
 func (t *StructLogTracer) encodeReturnData(rData []byte) *string {
 	if t.lastReturnDataHex == nil || len(rData) != len(t.lastReturnData) || &rData[0] != &t.lastReturnData[0] {
@@ -329,11 +377,12 @@ func (t *StructLogTracer) encodeReturnData(rData []byte) *string {
 }
 
 // updatePendingGasUsed updates the GasUsed field for the pending log at the given depth.
-// GasUsed = pendingLog.Gas - currentGas (the gas consumed by that opcode).
+// GasUsed = pendingGas - currentGas (the execution gas consumed by that opcode).
 func (t *StructLogTracer) updatePendingGasUsed(depth int, currentGas uint64) {
 	// Ensure pendingIdx has enough capacity for this depth.
 	for len(t.pendingIdx) <= depth {
 		t.pendingIdx = append(t.pendingIdx, -1)
+		t.pendingGas = append(t.pendingGas, 0)
 	}
 
 	// Clear pending indices for deeper levels (we've returned from those calls).
@@ -344,17 +393,15 @@ func (t *StructLogTracer) updatePendingGasUsed(depth int, currentGas uint64) {
 
 	// Update GasUsed for pending log at current depth.
 	if prevIdx := t.pendingIdx[depth]; prevIdx >= 0 && prevIdx < len(t.logs) {
-		t.logs[prevIdx].GasUsed = t.logs[prevIdx].Gas - currentGas
+		t.logs[prevIdx].GasUsed = t.pendingGas[depth] - currentGas
 	}
 }
 
-// setPendingIdx sets the pending log index for the given depth.
-func (t *StructLogTracer) setPendingIdx(depth, logIdx int) {
-	for len(t.pendingIdx) <= depth {
-		t.pendingIdx = append(t.pendingIdx, -1)
-	}
-
+// setPending sets the pending log for the given depth and the gas it started with.
+// updatePendingGasUsed has made room for the depth.
+func (t *StructLogTracer) setPending(depth, logIdx int, gas uint64) {
 	t.pendingIdx[depth] = logIdx
+	t.pendingGas[depth] = gas
 }
 
 // resolvePendingCreates resolves any pending CREATE/CREATE2 opcodes that have completed.
@@ -387,6 +434,8 @@ func (t *StructLogTracer) resolvePendingCreates(currentDepth int, scope tracing.
 // transaction sent straight to a precompile (depth 0) is recorded as the root call. Any other
 // call with no CALL log behind it (a frame transaction's frame) is not recorded.
 func (t *StructLogTracer) OnEnter(depth int, _ byte, _ accounts.Address, to accounts.Address, precompile bool, input []byte, _ uint64, _ uint256.Int, _ []byte) {
+	t.stateGas.enter(len(t.logs) - 1)
+
 	if !precompile || (t.lastCallIdx < 0 && depth != 0) {
 		return
 	}
@@ -407,16 +456,23 @@ func (t *StructLogTracer) OnEnter(depth int, _ byte, _ accounts.Address, to acco
 	t.logs[t.pendingPrecompile].Precompile = call
 }
 
-// OnExit is called when execution exits. A call into a precompile exits with the precompile's
+// OnExit is called when execution exits, when erigon reports execution gas only.
+func (t *StructLogTracer) OnExit(depth int, output []byte, gasUsed uint64, err error, reverted bool) {
+	t.captureExit(depth, output, mdgas.MdGasUsage{Execution: gasUsed}, err, reverted)
+}
+
+// captureExit is called when execution exits. A call into a precompile exits with the precompile's
 // error, which also covers a call that failed before the precompile ran.
-func (t *StructLogTracer) OnExit(depth int, output []byte, gasUsed uint64, err error, _ bool) {
+func (t *StructLogTracer) captureExit(depth int, output []byte, gasUsed mdgas.MdGasUsage, err error, reverted bool) {
 	t.lastCallIdx = -1
+
+	t.stateGas.exit(gasUsed.State, reverted)
 
 	if depth != 0 {
 		if t.pendingPrecompile >= 0 {
 			call := t.logs[t.pendingPrecompile].Precompile
 			call.Success = err == nil
-			call.GasUsed = gasUsed
+			call.GasUsed = gasUsed.Execution
 			t.pendingPrecompile = -1
 		}
 
@@ -425,7 +481,7 @@ func (t *StructLogTracer) OnExit(depth int, output []byte, gasUsed uint64, err e
 
 	if t.rootPrecompile != nil {
 		t.rootPrecompile.Success = err == nil
-		t.rootPrecompile.GasUsed = gasUsed
+		t.rootPrecompile.GasUsed = gasUsed.Execution
 	}
 
 	t.output = make([]byte, len(output))
@@ -435,6 +491,8 @@ func (t *StructLogTracer) OnExit(depth int, output []byte, gasUsed uint64, err e
 
 // GetTraceTransaction returns the trace result in execution-processor format.
 func (t *StructLogTracer) GetTraceTransaction() *execution.TraceTransaction {
+	t.stateGas.settle(t.logs)
+
 	trace := &execution.TraceTransaction{
 		Gas:               t.gasUsed,
 		Failed:            t.err != nil,

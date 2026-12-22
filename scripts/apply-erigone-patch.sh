@@ -190,6 +190,10 @@ copy_overlay_files() {
             echo -e "${YELLOW}  Skipped $base (not for the $VARIANT variant)${NC}"
             continue
         fi
+        if [[ "$base" == state_gas_hooks_main* ]] && ! grep -q "OnOpcodeV2" execution/tracing/hooks.go; then
+            echo -e "${YELLOW}  Skipped $base (this erigon has no V2 tracing hooks)${NC}"
+            continue
+        fi
         cp "$f" "$dst/"
         echo -e "${GREEN}  Copied $dst/$base${NC}"
     done
