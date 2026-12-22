@@ -25,7 +25,7 @@ func init() {
 			t.OnOpcode(pc, opcode, gas.Execution, cost.Execution, scope, rData, depth, err)
 
 			if cost.State != 0 && err == nil {
-				t.stateGas.charge(vm.OpCode(opcode), len(t.opcodes)-1, cost.State, scope)
+				t.stateGas.charge(vm.OpCode(opcode), t.opcodeIndex(), cost.State, scope)
 			}
 		}
 		hooks.OnExitV2 = func(depth int, output []byte, gasUsed mdgas.MdGasUsage, err error, reverted bool) {

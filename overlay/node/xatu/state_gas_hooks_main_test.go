@@ -5,10 +5,12 @@ package xatu
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"math/big"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -387,6 +389,18 @@ func replayBlockContext(header *erigontypes.Header, cfg *chain.Config) evmtypes.
 func simulate(t *testing.T, src *replaySource, schedule *CustomGasSchedule) (*executionResult, map[string]TracerBreakdown) {
 	t.Helper()
 
+	result, tracer, err := simulateUntil(t.Context(), t, src, schedule)
+	require.NoError(t, err)
+	require.NoError(t, result.ApplyErr)
+
+	result.TopLevelGas = tracer.GetTopLevelGas()
+
+	return result, tracer.GetRawBreakdown()
+}
+
+func simulateUntil(ctx context.Context, t *testing.T, src *replaySource, schedule *CustomGasSchedule) (*executionResult, *SimulationTracer, error) {
+	t.Helper()
+
 	blockCtx := replayBlockContext(src.header, src.cfg)
 	rules := blockCtx.Rules(src.cfg)
 	signer := erigontypes.MakeSigner(src.cfg, src.header.Number.Uint64(), src.header.Time)
@@ -396,13 +410,9 @@ func simulate(t *testing.T, src *replaySource, schedule *CustomGasSchedule) (*ex
 	msg.SetCheckNonce(false)
 
 	tracer := NewSimulationTracer(schedule)
-	result, err := (&Service{}).simulateMessage(erigonstate.New(src.reader), blockCtx, protocol.NewEVMTxContext(msg), msg, rules, src.cfg, schedule, tracer, false)
-	require.NoError(t, err)
-	require.NoError(t, result.ApplyErr)
+	result, err := (&Service{}).simulateMessage(ctx, erigonstate.New(src.reader), blockCtx, protocol.NewEVMTxContext(msg), msg, rules, src.cfg, schedule, tracer, false)
 
-	result.TopLevelGas = tracer.GetTopLevelGas()
-
-	return result, tracer.GetRawBreakdown()
+	return result, tracer, err
 }
 
 func breakdownGas(breakdown map[string]TracerBreakdown) uint64 {
@@ -474,6 +484,23 @@ func TestSimulationOverridesAmsterdamPrices(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSimulationStopsWithItsContext runs a loop that costs nothing, which only the context can end.
+func TestSimulationStopsWithItsContext(t *testing.T) {
+	doc := readAmsterdamReplays(t)["0x2cd61671"].hoodiReplay
+	contract := *newAmsterdamReplaySource(t, &doc).txn.GetTo()
+
+	account := doc.Prestate[contract]
+	account.Code = []byte{byte(vm.JUMPDEST), byte(vm.PUSH0), byte(vm.JUMP)}
+	doc.Prestate[contract] = account
+	src := newAmsterdamReplaySource(t, &doc)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	_, _, err := simulateUntil(ctx, t, src, &CustomGasSchedule{Overrides: map[string]uint64{"JUMPDEST": 0, "PUSH0": 0, "JUMP": 0}})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
 // TestBlockGasSummary requires a block's gas to be the larger of its two dimensions from Amsterdam, and the

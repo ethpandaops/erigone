@@ -21,6 +21,9 @@ package xatu
 import (
 	"context"
 	"fmt"
+	"time"
+
+	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
@@ -136,6 +139,33 @@ type executionResult struct {
 	TopLevelGas       uint64 // Gas it paid outside its opcodes and intrinsic gas, from Amsterdam
 }
 
+// simulationTimeout stops a simulation. A schedule can price a loop at zero, which then never runs out of gas.
+// Blocks take a few seconds.
+const simulationTimeout = 25 * time.Second
+
+var (
+	errSimulationTimeout = fmt.Errorf("took longer than %s", simulationTimeout)
+
+	// simulationSlots limits the simulations that run at once, each on one core. The others wait.
+	simulationSlots = semaphore.NewWeighted(2)
+)
+
+// acquireSimulation waits for a slot and returns a context that ends with the caller's or at the timeout.
+func acquireSimulation(ctx context.Context) (context.Context, func(), error) {
+	ctx, cancel := context.WithTimeoutCause(ctx, simulationTimeout, errSimulationTimeout)
+
+	if err := simulationSlots.Acquire(ctx, 1); err != nil {
+		cancel()
+
+		return nil, nil, fmt.Errorf("no simulation slot came free: %w", context.Cause(ctx))
+	}
+
+	return ctx, func() {
+		simulationSlots.Release(1)
+		cancel()
+	}, nil
+}
+
 // SimulateBlockGas re-executes a block with a custom gas schedule.
 // It runs two parallel EVM executions per transaction: one with standard gas costs
 // and one with the custom gas schedule. This ensures accurate gas accounting.
@@ -143,6 +173,12 @@ func (s *Service) SimulateBlockGas(
 	ctx context.Context,
 	req SimulateBlockGasRequest,
 ) (*SimulateBlockGasResult, error) {
+	ctx, release, err := acquireSimulation(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
 	tx, err := s.db.BeginTemporalRo(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to begin transaction: %w", err)
@@ -270,6 +306,12 @@ func (s *Service) SimulateTransactionGas(
 	ctx context.Context,
 	req SimulateTransactionGasRequest,
 ) (*SimulateTransactionGasResult, error) {
+	ctx, release, err := acquireSimulation(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
 	tx, err := s.db.BeginTemporalRo(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to begin transaction: %w", err)
@@ -495,11 +537,12 @@ func (s *Service) executeSingleTransaction(
 		typedMsg.SetCheckNonce(false)
 	}
 
-	return s.simulateMessage(statedb, blockCtx, txCtx, msg, chainRules, execChainConfig, gasSchedule, tracer, maxGasLimit)
+	return s.simulateMessage(ctx, statedb, blockCtx, txCtx, msg, chainRules, execChainConfig, gasSchedule, tracer, maxGasLimit)
 }
 
 // simulateMessage runs a transaction on the state before it with the given gas schedule.
 func (s *Service) simulateMessage(
+	ctx context.Context,
 	statedb *erigonstate.IntraBlockState,
 	blockCtx evmtypes.BlockContext,
 	txCtx evmtypes.TxContext,
@@ -558,7 +601,14 @@ func (s *Service) simulateMessage(
 	// overridden one.
 	gasBailout := maxGasLimit
 	gp := new(protocol.GasPool).AddGas(msg.Gas()).AddBlobGas(msg.BlobGas())
+
+	stop := context.AfterFunc(ctx, evm.Cancel)
 	execResult, err := protocol.ApplyMessage(evm, msg, gp, true, gasBailout, s.engine)
+	stop()
+
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("simulation stopped: %w", context.Cause(ctx))
+	}
 
 	// Determine status
 	status := "success"
