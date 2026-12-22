@@ -3,11 +3,15 @@
 package xatu
 
 import (
+	"errors"
+
 	"github.com/holiman/uint256"
 
 	"github.com/ethpandaops/execution-processor/pkg/ethereum/execution"
 
+	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/execution/vm"
 )
 
 // stateGas follows a transaction's EIP-8037 state gas.
@@ -36,6 +40,30 @@ type storageSlot struct {
 	key     uint256.Int
 }
 
+// topLevelGas is what an Amsterdam transaction pays on top of its intrinsic gas outside any opcode
+// (EIP-2780): its authorizations, the account it creates, loading a delegated recipient's code, and
+// the code deposit of a contract creation. A transaction that fails gets some of it back.
+type topLevelGas struct {
+	total, state uint64
+
+	exited bool // the root frame has ended
+}
+
+// exit ends the root frame, which used executionGas. deposit is the state gas of its code deposit, which
+// also hashes the code at wordGas per word.
+func (g *topLevelGas) exit(output []byte, executionGas uint64, deposit int64, wordGas uint64, err error) {
+	g.exited = true
+
+	switch {
+	case errors.Is(err, vm.ErrRuntimeOutOfGas):
+		// The transaction could not pay its charges before the root frame, which undoes them and burns its gas.
+		g.total, g.state = executionGas, 0
+	case err == nil && deposit > 0:
+		g.total += uint64(deposit) + wordGas*vm.ToWordSize(uint64(len(output)))
+		g.state += uint64(deposit)
+	}
+}
+
 type stateGasFrame struct {
 	entries int   // len(entries) when the frame started
 	used    int64 // used when the frame started
@@ -45,6 +73,27 @@ type stateGasFrame struct {
 func (s *stateGas) add(entry stateGasEntry) {
 	s.entries = append(s.entries, entry)
 	s.used += entry.amount
+}
+
+// charge records the state gas the opcode at index log charged, or refilled when cost is negative.
+// Only SSTORE refills state gas itself: it clears a slot the transaction created.
+func (s *stateGas) charge(op vm.OpCode, log int, cost int64, scope tracing.OpContext) {
+	if op != vm.SSTORE {
+		s.add(stateGasEntry{log: log, amount: cost})
+
+		return
+	}
+
+	stack := scope.StackData()
+	slot := storageSlot{address: scope.Address(), key: stack[len(stack)-1]}
+
+	if cost < 0 {
+		s.refillSlot(slot, cost)
+
+		return
+	}
+
+	s.add(stateGasEntry{log: log, slot: &slot, amount: cost})
 }
 
 // refillSlot cancels the charge for creating slot.
@@ -66,10 +115,11 @@ func (s *stateGas) enter(opener int) {
 	s.frames = append(s.frames, stateGasFrame{entries: len(s.entries), used: s.used, opener: opener})
 }
 
-// exit ends the current frame, whose net state gas the EVM reports as used.
-func (s *stateGas) exit(used int64, reverted bool) {
+// exit ends the current frame, whose net state gas the EVM reports as used. It returns the code deposit
+// of the root frame, which no opcode opened.
+func (s *stateGas) exit(used int64, reverted bool) (rootDeposit int64) {
 	if len(s.frames) == 0 {
-		return
+		return 0
 	}
 
 	frame := s.frames[len(s.frames)-1]
@@ -77,11 +127,18 @@ func (s *stateGas) exit(used int64, reverted bool) {
 
 	if !reverted {
 		// The code deposit of a CREATE is charged after the frame's last opcode.
-		if deposit := used - (s.used - frame.used); deposit > 0 && frame.opener >= 0 {
-			s.add(stateGasEntry{log: frame.opener, amount: deposit})
+		deposit := used - (s.used - frame.used)
+		if deposit <= 0 {
+			return 0
 		}
 
-		return
+		if frame.opener < 0 {
+			return deposit
+		}
+
+		s.add(stateGasEntry{log: frame.opener, amount: deposit})
+
+		return 0
 	}
 
 	s.entries = s.entries[:frame.entries]
@@ -92,10 +149,12 @@ func (s *stateGas) exit(used int64, reverted bool) {
 		s.used -= s.entries[last].amount
 		s.entries = s.entries[:last]
 	}
+
+	return 0
 }
 
-// settle adds the state gas each opcode still owes to its GasUsed, and to that of the calls around it. The
-// logs come in with GasUsed holding execution gas only.
+// settle records the state gas each opcode still owes, and adds it to its GasUsed and to that of the calls
+// around it. The logs come in with GasUsed holding execution gas only.
 func (s *stateGas) settle(logs []execution.StructLog) {
 	if len(s.entries) == 0 {
 		return
@@ -129,6 +188,7 @@ func (s *stateGas) settle(logs []execution.StructLog) {
 
 		open = append(open, openLog{log: i, before: total})
 		total += owed[i]
+		logs[i].StateGas = uint64(owed[i])
 	}
 
 	closeTo(0)

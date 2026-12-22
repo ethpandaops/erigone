@@ -82,9 +82,21 @@ type SimulationTracer struct {
 	// Precompile address->name lookup for gas breakdown attribution
 	precompiles vm.PrecompiledContracts
 
+	// opcodeCount counts the opcodes run, the last of them lastOpcode. opcodeAt names those that stateGas
+	// refers to by index.
+	opcodeCount int
+	lastOpcode  byte
+	opcodeAt    map[int]byte
+
+	stateGas stateGas
+	topLevel topLevelGas
+
 	// VM context
 	env *tracing.VMContext
 }
+
+// addSimulationStateGasHooks is addStateGasHooks for SimulationTracer.
+var addSimulationStateGasHooks = func(*SimulationTracer, *tracing.Hooks) {}
 
 // NewSimulationTracer creates a new simulation tracer.
 func NewSimulationTracer(schedule *CustomGasSchedule) *SimulationTracer {
@@ -94,18 +106,23 @@ func NewSimulationTracer(schedule *CustomGasSchedule) *SimulationTracer {
 		opcodeCounts: make(map[string]uint64, 64),
 		callStack:    make([]callFrame, 0, 16),
 		callErrors:   make([]CallError, 0, 8),
+		opcodeAt:     make(map[int]byte, 16),
 	}
 }
 
 // Hooks returns the tracing hooks for the EVM.
 func (t *SimulationTracer) Hooks() *tracing.Hooks {
-	return &tracing.Hooks{
+	hooks := &tracing.Hooks{
 		OnTxStart: t.OnTxStart,
 		OnTxEnd:   t.OnTxEnd,
 		OnEnter:   t.OnEnter,
 		OnExit:    t.OnExit,
 		OnOpcode:  t.OnOpcode,
 	}
+
+	addSimulationStateGasHooks(t, hooks)
+
+	return hooks
 }
 
 // OnTxStart is called when a transaction starts.
@@ -128,6 +145,8 @@ func (t *SimulationTracer) OnTxEnd(_ *types.Receipt, _ error) {
 
 // OnEnter is called when a call frame is entered.
 func (t *SimulationTracer) OnEnter(depth int, typ byte, from accounts.Address, to accounts.Address, precompile bool, input []byte, gas uint64, value uint256.Int, code []byte) {
+	t.stateGas.enter(t.opcodeIndex())
+
 	// Get the call type name from the opcode
 	typName := opcodeStrings[typ]
 	if typName == "" {
@@ -217,6 +236,8 @@ func (t *SimulationTracer) OnExit(depth int, output []byte, gasUsed uint64, err 
 // where we can compute: overhead = cost - childGas.
 func (t *SimulationTracer) OnOpcode(pc uint64, opcode byte, gas, cost uint64, scope tracing.OpContext, rData []byte, depth int, err error) {
 	opName := opcodeStrings[opcode]
+	t.opcodeCount++
+	t.lastOpcode = opcode
 
 	// Check if there's an unresolved pending CALL at the same depth
 	// This happens when a CALL fails before OnEnter (e.g., insufficient balance)
@@ -245,6 +266,14 @@ func (t *SimulationTracer) OnOpcode(pc uint64, opcode byte, gas, cost uint64, sc
 	t.totalGasUsed += cost
 }
 
+// opcodeIndex returns the index of the last opcode run, and keeps its name for GetRawBreakdown.
+func (t *SimulationTracer) opcodeIndex() int {
+	index := t.opcodeCount - 1
+	t.opcodeAt[index] = t.lastOpcode
+
+	return index
+}
+
 // TracerBreakdown is the raw data from a single tracer execution.
 type TracerBreakdown struct {
 	Count uint64
@@ -253,11 +282,19 @@ type TracerBreakdown struct {
 
 // GetRawBreakdown returns the raw per-opcode data from this tracer's execution.
 // The caller combines data from two tracers (original and simulated) into OpcodeSummary.
+// An opcode's gas includes the state gas it ends up paying for.
 func (t *SimulationTracer) GetRawBreakdown() map[string]TracerBreakdown {
 	result := make(map[string]TracerBreakdown, len(t.opcodeCounts))
 
+	state := make(map[string]int64, 8)
+	for _, e := range t.stateGas.entries {
+		if e.log >= 0 {
+			state[opcodeStrings[t.opcodeAt[e.log]]] += e.amount
+		}
+	}
+
 	for opcode, count := range t.opcodeCounts {
-		gas := t.gasUsed[opcode]
+		gas := t.gasUsed[opcode] + uint64(state[opcode])
 		result[opcode] = TracerBreakdown{
 			Count: count,
 			Gas:   gas,
@@ -270,6 +307,11 @@ func (t *SimulationTracer) GetRawBreakdown() map[string]TracerBreakdown {
 // GetTotalGasUsed returns the total gas used by all opcodes.
 func (t *SimulationTracer) GetTotalGasUsed() uint64 {
 	return t.totalGasUsed
+}
+
+// GetTopLevelGas returns the gas an Amsterdam transaction paid outside its opcodes and intrinsic gas.
+func (t *SimulationTracer) GetTopLevelGas() uint64 {
+	return t.topLevel.total
 }
 
 // GetRevertCount returns the number of REVERT opcodes executed.
@@ -308,6 +350,10 @@ func (t *SimulationTracer) Reset() {
 	t.pendingCallType = ""
 	t.pendingPrecompile = false
 	t.pendingPrecompileName = ""
+	t.opcodeCount = 0
+	clear(t.opcodeAt)
+	t.stateGas = stateGas{}
+	t.topLevel = topLevelGas{}
 }
 
 // Note: opcodeStrings is defined in tracer.go and shared across the package.

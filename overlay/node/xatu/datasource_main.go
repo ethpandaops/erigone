@@ -463,6 +463,7 @@ func (s *Service) executeWithTracer(
 		Tracer:    tracer.Hooks(),
 		NoBaseFee: true,
 	})
+	tracer.amsterdam = evm.ChainRules().IsAmsterdam
 
 	// Call OnTxStart to initialize the tracer with the VM context.
 	// This is required for the tracer to capture refund values via GetRefund().

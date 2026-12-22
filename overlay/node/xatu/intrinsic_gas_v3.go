@@ -19,10 +19,12 @@ func calcIntrinsicGasForTx(txn erigontypes.Transaction, chainRules *chain.Rules,
 		storageKeysLen = uint64(accessList.StorageKeys())
 	}
 
+	authorizationsLen := uint64(len(txn.GetAuthorizations()))
+
 	intrinsicGas, _, _ := fixedgas.IntrinsicGas(
 		txn.GetData(), accessListLen, storageKeysLen,
 		txn.GetTo() == nil, chainRules.IsHomestead, chainRules.IsIstanbul,
-		chainRules.IsShanghai, chainRules.IsPrague, false, 0,
+		chainRules.IsShanghai, chainRules.IsPrague, false, authorizationsLen,
 	)
 
 	if gasSchedule != nil {
@@ -31,7 +33,8 @@ func calcIntrinsicGasForTx(txn erigontypes.Transaction, chainRules *chain.Rules,
 			intrinsicGas, _ = vm.CalcCustomIntrinsicGas(
 				vmSchedule, txn.GetData(), accessListLen, storageKeysLen,
 				txn.GetTo() == nil, chainRules.IsHomestead, chainRules.IsIstanbul,
-				chainRules.IsShanghai, chainRules.IsPrague, 0,
+				chainRules.IsShanghai, chainRules.IsPrague, authorizationsLen,
+				true, false, false, // no charge for the recipient, as in the EVM patch
 			)
 		}
 	}

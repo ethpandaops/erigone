@@ -54,7 +54,7 @@ index 1f62a57d2b..fc1736a759 100644
 +	// Xatu: Allow custom intrinsic gas schedule overrides for gas simulation
 +	if st.evm.GasSchedule != nil && st.evm.GasSchedule.HasIntrinsicOverrides() {
 +		isEIP3860 := vmConfig.HasEip3860(rules)
-+		gas, floorGas := vm.CalcCustomIntrinsicGas(st.evm.GasSchedule, st.data, uint64(len(accessTuples)), uint64(accessTuples.StorageKeys()), contractCreation, rules.IsHomestead, rules.IsIstanbul, isEIP3860, rules.IsPrague, uint64(len(auths)))
++		gas, floorGas := vm.CalcCustomIntrinsicGas(st.evm.GasSchedule, st.data, uint64(len(accessTuples)), uint64(accessTuples.StorageKeys()), contractCreation, rules.IsHomestead, rules.IsIstanbul, isEIP3860, rules.IsPrague, uint64(len(auths)), !contractCreation && st.msg.To() == st.msg.From(), !st.msg.Value().IsZero(), rules.IsAmsterdam)
 +		intrinsicGasResult = mdgas.IntrinsicGasCalcResult{ExecutionGas: gas, FloorGasCost: floorGas}
 +		overflow = false
 +	}

@@ -243,6 +243,8 @@ var gasDescriptions = map[string]string{
 	// Intrinsic Gas (charged before EVM execution)
 	"TX_BASE":             "Base transaction cost (21,000 for regular transactions). Charged before EVM execution.",
 	"TX_CREATE_BASE":      "Base cost for contract creation transactions (53,000). Replaces TX_BASE for CREATE transactions.",
+	"TX_CALL":             "Cost of a transaction to an account other than its sender. Not charged before Glamsterdam (EIP-2780).",
+	"TX_VALUE":            "Cost of a transaction that sends value to another account. Not charged before Glamsterdam (EIP-2780).",
 	"TX_DATA_ZERO":        "Per zero byte of calldata (4 gas). Part of intrinsic gas, charged before EVM execution.",
 	"TX_DATA_NONZERO":     "Per non-zero byte of calldata (16 gas post-Istanbul). Part of intrinsic gas.",
 	"TX_ACCESS_LIST_ADDR": "Per address in EIP-2930 access list (2,400 gas). Berlin+.",
@@ -279,6 +281,27 @@ var gasDescriptions = map[string]string{
 	"PC_BLS12_PAIRING_CHECK_PER_PAIR": "BLS12-381 per-pair cost.",
 	"PC_BLS12_G1MSM_MUL_GAS":          "BLS12-381 G1 MSM per-point multiplier. Total = k * mul_gas * discount[k] / 1000.",
 	"PC_BLS12_G2MSM_MUL_GAS":          "BLS12-381 G2 MSM per-point multiplier. Total = k * mul_gas * discount[k] / 1000.",
+}
+
+// amsterdamGasDescriptions replaces the descriptions of parameters whose cost Amsterdam changed.
+var amsterdamGasDescriptions = map[string]string{
+	"STATE_BYTE":             "State gas per byte of new state (EIP-8037). A new account is 120 bytes, a new storage slot 64, an EIP-7702 delegation 23, and deployed code its own size.",
+	"SSTORE_WRITE":           "First change to a storage slot in a transaction (EIP-8038), on top of SLOAD_COLD or SLOAD_WARM. A new slot also pays 64 × STATE_BYTE.",
+	"CALL_COLD":              "Cost of an address not yet accessed in the transaction (EIP-8038). Replaces the warm cost.",
+	"CALL_VALUE_XFER":        "Additional cost when CALL transfers ETH value (EIP-8038). Includes the 2,300 gas stipend. An account the transfer creates also pays 120 × STATE_BYTE.",
+	"CREATE":                 "Base cost only. Total = CREATE + (INIT_CODE_WORD × words) + memory expansion + 120 × STATE_BYTE for the account + STATE_BYTE × code bytes + (KECCAK256_WORD × code words).",
+	"CREATE2":                "Base cost only. Total = CREATE2 + (INIT_CODE_WORD × words) + (KECCAK256_WORD × words) + memory expansion + 120 × STATE_BYTE for the account + STATE_BYTE × code bytes + (KECCAK256_WORD × code words).",
+	"CREATE_BY_SELFDESTRUCT": "Cost when SELFDESTRUCT sends funds to a non-existent account (EIP-8038). Creating the account also pays 120 × STATE_BYTE.",
+	"EXTCODESIZE":            "Get code size of external account. Base cost, with a second warm access for the code (EIP-8038); first access to address adds CALL_COLD less the warm cost.",
+	"EXTCODECOPY":            "Copy external account code to memory. Base cost only, with a second warm access for the code (EIP-8038). Total = EXTCODECOPY + (COPY × words) + memory expansion. First access adds CALL_COLD less the warm cost.",
+	"TX_BASE":                "Base transaction cost (12,000 gas, EIP-2780). A call to another account adds TX_CALL, and sending it value adds TX_VALUE.",
+	"TX_CREATE_BASE":         "Base cost for contract creation transactions (24,000 gas, EIP-2780). Replaces TX_BASE. The new account also pays 120 × STATE_BYTE.",
+	"TX_CALL":                "Cost of a transaction to an account other than its sender (3,000 gas, EIP-2780).",
+	"TX_VALUE":               "Cost of a transaction that sends value to another account (6,000 gas, EIP-2780). An account it creates also pays 120 × STATE_BYTE.",
+	"TX_ACCESS_LIST_ADDR":    "Per address in the access list (2,900 gas, EIP-8038). Its 20 bytes also pay 80 × TX_FLOOR_PER_TOKEN (EIP-7981).",
+	"TX_ACCESS_LIST_KEY":     "Per storage key in the access list (2,000 gas, EIP-8038). Its 32 bytes also pay 128 × TX_FLOOR_PER_TOKEN (EIP-7981).",
+	"TX_FLOOR_PER_TOKEN":     "Calldata floor cost per token (16 gas, EIP-7976), at 4 tokens per byte of calldata or access list. Floor = the transaction's base costs + tokens × TX_FLOOR_PER_TOKEN.",
+	"TX_AUTH_COST":           "Per authorization in EIP-7702 SetCode transactions (7,816 gas, EIP-8037). An account it creates also pays 120 × STATE_BYTE, and a new delegation 23 × STATE_BYTE.",
 }
 
 // GasScheduleForRules returns default gas values for a fork.
@@ -340,6 +363,8 @@ func GasScheduleForRules(rules *chain.Rules) *CustomGasSchedule {
 	// Intrinsic gas defaults
 	schedule.Overrides[vm.GasKeyTxBase] = params.TxGas
 	schedule.Overrides[vm.GasKeyTxCreateBase] = params.TxGasContractCreation
+	schedule.Overrides[vm.GasKeyTxCall] = 0
+	schedule.Overrides[vm.GasKeyTxValue] = 0
 	schedule.Overrides[vm.GasKeyTxDataZero] = params.TxDataZeroGas
 	if rules.IsIstanbul {
 		schedule.Overrides[vm.GasKeyTxDataNonZero] = params.TxDataNonZeroGasEIP2028
@@ -356,6 +381,10 @@ func GasScheduleForRules(rules *chain.Rules) *CustomGasSchedule {
 	if rules.IsPrague {
 		schedule.Overrides[vm.GasKeyTxFloorPerToken] = params.TxTotalCostFloorPerToken
 		schedule.Overrides[vm.GasKeyTxAuthCost] = params.PerEmptyAccountCost
+	}
+
+	if isAmsterdam(rules) {
+		setAmsterdamGas(schedule.Overrides)
 	}
 
 	// Precompile gas defaults (fork-aware)
@@ -409,6 +438,10 @@ func GasScheduleResponseForRules(rules *chain.Rules) *GasScheduleResponse {
 
 	for name, value := range schedule.Overrides {
 		desc := gasDescriptions[name]
+		if amsterdam := amsterdamGasDescriptions[name]; amsterdam != "" && isAmsterdam(rules) {
+			desc = amsterdam
+		}
+
 		if desc == "" {
 			desc = "Gas cost for " + name + " operation."
 		}
