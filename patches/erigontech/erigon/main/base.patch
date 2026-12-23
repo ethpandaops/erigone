@@ -1,8 +1,8 @@
 diff --git a/cmd/utils/flags.go b/cmd/utils/flags.go
-index a86dfbd0ad..c9e4a68be5 100644
+index 80af264..1e65d8e 100644
 --- a/cmd/utils/flags.go
 +++ b/cmd/utils/flags.go
-@@ -1305,6 +1305,12 @@ var (
+@@ -1309,6 +1309,12 @@ var (
  		Usage: "Suppress background state-aggregator (Domain/Hist/II) file build/merge and E2 block-snapshot retirement goroutines so execution is not perturbed by housekeeping work (legacy env var: NO_BACKGROUND_E3_BUILD=true). Diagnostic / focused-performance-testing use only — NOT an operational setting.",
  		Value: false,
  	}
@@ -15,7 +15,7 @@ index a86dfbd0ad..c9e4a68be5 100644
  )
  
  var MetricFlags = []cli.Flag{&MetricsEnabledFlag, &MetricsHTTPFlag, &MetricsPortFlag}
-@@ -2215,6 +2221,9 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
+@@ -2220,6 +2226,9 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
  
  	cfg.Ethstats = ctx.String(EthStatsURLFlag.Name)
  
@@ -26,7 +26,7 @@ index a86dfbd0ad..c9e4a68be5 100644
  	setCommitmentV3(ctx, nodeConfig.Dirs, chain, logger, cfg.Snapshot)
  
 diff --git a/common/math/integer.go b/common/math/integer.go
-index 95ca56f359..7344d2a50f 100644
+index 95ca56f..7344d2a 100644
 --- a/common/math/integer.go
 +++ b/common/math/integer.go
 @@ -139,3 +139,12 @@ func NextPowerOfTwo(n uint64) uint64 {
@@ -43,7 +43,7 @@ index 95ca56f359..7344d2a50f 100644
 +	return x - y
 +}
 diff --git a/execution/protocol/txn_executor.go b/execution/protocol/txn_executor.go
-index 1f62a57d2b..fc1736a759 100644
+index 1f62a57..bba2cf9 100644
 --- a/execution/protocol/txn_executor.go
 +++ b/execution/protocol/txn_executor.go
 @@ -470,6 +470,14 @@ func (st *TxnExecutor) Execute(refunds bool, gasBailout bool) (result *evmtypes.
@@ -62,7 +62,7 @@ index 1f62a57d2b..fc1736a759 100644
  		return nil, ErrGasUintOverflow
  	}
 diff --git a/execution/state/transaction_state.go b/execution/state/transaction_state.go
-index d3f7844b47..e6e90a3f8b 100644
+index d3f7844..e6e90a3 100644
 --- a/execution/state/transaction_state.go
 +++ b/execution/state/transaction_state.go
 @@ -132,6 +132,9 @@ func (aa AccessSet) Merge(other AccessSet) AccessSet {
@@ -88,7 +88,7 @@ index d3f7844b47..e6e90a3f8b 100644
  // numbering back to zero, keeping the state changes Reset would drop.
  func (ts *TransactionState) ResetLogs() {
 diff --git a/execution/tracing/hooks.go b/execution/tracing/hooks.go
-index c853680b06..ec951b520c 100644
+index c853680..ec951b5 100644
 --- a/execution/tracing/hooks.go
 +++ b/execution/tracing/hooks.go
 @@ -56,6 +56,9 @@ type TransactionState interface {
@@ -110,7 +110,7 @@ index c853680b06..ec951b520c 100644
  	// Rules is the resolved rule set the EVM ran under. Tracers classify
  	// precompiles from it rather than rebuilding one, so a chain whose forks or
 diff --git a/execution/vm/contracts.go b/execution/vm/contracts.go
-index 65f8678908..6f9783adce 100644
+index 65f8678..6f9783a 100644
 --- a/execution/vm/contracts.go
 +++ b/execution/vm/contracts.go
 @@ -290,8 +290,11 @@ func ActivePrecompiles(rules *chain.Rules) []accounts.Address {
@@ -127,7 +127,7 @@ index 65f8678908..6f9783adce 100644
  		return nil, suppliedGas, ErrOutOfGas
  	}
 diff --git a/execution/vm/contracts_bench_test.go b/execution/vm/contracts_bench_test.go
-index e76e1c2643..147da71e36 100644
+index e76e1c2..147da71 100644
 --- a/execution/vm/contracts_bench_test.go
 +++ b/execution/vm/contracts_bench_test.go
 @@ -173,7 +173,7 @@ func benchmarkPrecompiled(b *testing.B, addr string, test precompiledTest) {
@@ -140,7 +140,7 @@ index e76e1c2643..147da71e36 100644
  		bench.StopTimer()
  		elapsed := max(uint64(time.Since(start)), 1)
 diff --git a/execution/vm/contracts_fuzz_test.go b/execution/vm/contracts_fuzz_test.go
-index 0dbc30024c..e9259e38fc 100644
+index 0dbc300..e9259e3 100644
 --- a/execution/vm/contracts_fuzz_test.go
 +++ b/execution/vm/contracts_fuzz_test.go
 @@ -40,7 +40,7 @@ func FuzzPrecompiledContracts(f *testing.F) {
@@ -153,7 +153,7 @@ index 0dbc30024c..e9259e38fc 100644
  			t.Errorf("Precompiled %v modified input data", a)
  		}
 diff --git a/execution/vm/contracts_test.go b/execution/vm/contracts_test.go
-index 5d08f3c2f0..beb18ac2dc 100644
+index 5d08f3c..beb18ac 100644
 --- a/execution/vm/contracts_test.go
 +++ b/execution/vm/contracts_test.go
 @@ -125,7 +125,7 @@ func testPrecompiled(t *testing.T, addr string, test precompiledTest) {
@@ -285,7 +285,7 @@ index 5d08f3c2f0..beb18ac2dc 100644
  		t.Fatal("cache hit bypassed gas check")
  	}
 diff --git a/execution/vm/ecrecover_access_test.go b/execution/vm/ecrecover_access_test.go
-index b7fb3af410..f59cf0459d 100644
+index b7fb3af..f59cf04 100644
 --- a/execution/vm/ecrecover_access_test.go
 +++ b/execution/vm/ecrecover_access_test.go
 @@ -99,7 +99,7 @@ func TestRunPrecompiledEcrecoverState(t *testing.T) {
@@ -316,7 +316,7 @@ index b7fb3af410..f59cf0459d 100644
  		require.Equal(t, want, got)
  		require.Zero(t, left)
 diff --git a/execution/vm/evm.go b/execution/vm/evm.go
-index 3f87ac14d1..10df0244ce 100644
+index 3f87ac1..10df024 100644
 --- a/execution/vm/evm.go
 +++ b/execution/vm/evm.go
 @@ -95,7 +95,7 @@ func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdG
@@ -371,7 +371,7 @@ index 3f87ac14d1..10df0244ce 100644
  		TxHash:           evm.TxHash,
  	}
 diff --git a/execution/vm/export_test.go b/execution/vm/export_test.go
-index 11282f797b..34321c2de2 100644
+index 11282f7..34321c2 100644
 --- a/execution/vm/export_test.go
 +++ b/execution/vm/export_test.go
 @@ -19,7 +19,7 @@ package vm
@@ -384,7 +384,7 @@ index 11282f797b..34321c2de2 100644
  
  func KeepsFastPath(tracer *tracing.Hooks) bool { return keepsFastPath(tracer) }
 diff --git a/execution/vm/gas_table.go b/execution/vm/gas_table.go
-index 98a3fb4db6..fc5cd625ab 100644
+index 98a3fb4..fc5cd62 100644
 --- a/execution/vm/gas_table.go
 +++ b/execution/vm/gas_table.go
 @@ -93,7 +93,7 @@ func totalMemoryGas(words uint64) uint64 {
@@ -628,7 +628,7 @@ index 98a3fb4db6..fc5cd625ab 100644
  		}
  	}
 diff --git a/execution/vm/interpreter.go b/execution/vm/interpreter.go
-index 4a4ed00170..46d4ea736c 100644
+index 4a4ed00..46d4ea7 100644
 --- a/execution/vm/interpreter.go
 +++ b/execution/vm/interpreter.go
 @@ -62,6 +62,10 @@ type Config struct {
@@ -662,7 +662,7 @@ index 4a4ed00170..46d4ea736c 100644
  	switch {
  	case chainRules.IsBogota:
 diff --git a/execution/vm/jump_table.go b/execution/vm/jump_table.go
-index 3fd1c8cc22..9bdc9808c0 100644
+index 3fd1c8c..9bdc980 100644
 --- a/execution/vm/jump_table.go
 +++ b/execution/vm/jump_table.go
 @@ -54,6 +54,17 @@ type operation struct {
@@ -684,7 +684,7 @@ index 3fd1c8cc22..9bdc9808c0 100644
  	frontierInstructionSet         = newFrontierInstructionSet()
  	homesteadInstructionSet        = newHomesteadInstructionSet()
 diff --git a/execution/vm/operations_acl.go b/execution/vm/operations_acl.go
-index 5a1246f645..c63a3504eb 100644
+index 5a1246f..c63a350 100644
 --- a/execution/vm/operations_acl.go
 +++ b/execution/vm/operations_acl.go
 @@ -50,9 +50,10 @@ func makeGasSStoreFunc(clearingRefund uint64) gasFunc {
@@ -802,10 +802,10 @@ index 5a1246f645..c63a3504eb 100644
  			_, err := evm.intraBlockState.GetCode(addr)
  			if err != nil {
 diff --git a/node/cli/default_flags.go b/node/cli/default_flags.go
-index a3470e41c5..d050ca4219 100644
+index 7f54d48..81392f6 100644
 --- a/node/cli/default_flags.go
 +++ b/node/cli/default_flags.go
-@@ -292,5 +292,7 @@ var DefaultFlags = []cli.Flag{
+@@ -293,5 +293,7 @@ var DefaultFlags = []cli.Flag{
  	&utils.MCPPortFlag,
  
  	&utils.ErigondbDomainStepsInFrozenFileFlag,
@@ -814,10 +814,10 @@ index a3470e41c5..d050ca4219 100644
  	&utils.CommitmentPlainValuesFlag,
  }
 diff --git a/node/eth/backend.go b/node/eth/backend.go
-index c19e2c2be2..79aae4fe1d 100644
+index 51a34ca..257eb70 100644
 --- a/node/eth/backend.go
 +++ b/node/eth/backend.go
-@@ -1069,8 +1069,23 @@ func (s *Ethereum) Init(stack *node.Node, config *ethconfig.Config) error {
+@@ -1073,8 +1073,23 @@ func (s *Ethereum) Init(stack *node.Node, config *ethconfig.Config) error {
  		s.logger.Info("[witness-cache] eager witness cache enabled", "blocks", jsonrpc.WitnessCacheCapacity(httpRpcCfg.WitnessCacheBlocks), "headCapture", headCaptureMode)
  	}
  
@@ -842,7 +842,7 @@ index c19e2c2be2..79aae4fe1d 100644
  		mcpSrv, err := newMCPRPCServer(s.apiList, &httpRpcCfg, s.logger)
  		if err != nil {
 diff --git a/node/ethconfig/config.go b/node/ethconfig/config.go
-index e08aa831f0..b64510f6d6 100644
+index e08aa83..b64510f 100644
 --- a/node/ethconfig/config.go
 +++ b/node/ethconfig/config.go
 @@ -247,6 +247,8 @@ type Config struct {
