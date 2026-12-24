@@ -814,7 +814,7 @@ index 7f54d48..81392f6 100644
  	&utils.CommitmentPlainValuesFlag,
  }
 diff --git a/node/eth/backend.go b/node/eth/backend.go
-index 51a34ca..257eb70 100644
+index 7e8e8a5..f5628e1 100644
 --- a/node/eth/backend.go
 +++ b/node/eth/backend.go
 @@ -1073,8 +1073,23 @@ func (s *Ethereum) Init(stack *node.Node, config *ethconfig.Config) error {
