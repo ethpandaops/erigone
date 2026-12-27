@@ -325,6 +325,7 @@ func TestFailedTransactionGasMatchesChain(t *testing.T) {
 
 			if tt.outside {
 				require.Greater(t, topLevel, src.gas/4)
+				require.Less(t, opcodeGas(rows)[frameOpcode{0, "RETURN"}], src.gas/10, "gas of the opcode that ended the creation")
 			} else {
 				require.Equal(t, topLevel, result.TopLevelGas)
 			}

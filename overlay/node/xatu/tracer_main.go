@@ -487,7 +487,8 @@ func (t *StructLogTracer) captureExit(depth int, output []byte, gasUsed mdgas.Md
 
 // settleBurnedGas records the gas an Amsterdam transaction lost by failing with err, which no opcode's cost
 // holds, so that its trace adds up to the frameGas its root frame used. The opcode that failed gets it. When
-// none did, because a creation's code could not be stored or a precompile failed, it is top-level gas.
+// none did, because a creation's code could not be stored or a precompile failed, it is top-level gas. The GasUsed
+// of that opcode can exceed its Gas, which leaves out the state gas the transaction gets back and then loses.
 func (t *StructLogTracer) settleBurnedGas(frameGas uint64, err error) {
 	if !t.amsterdam || t.frameTransaction || err == nil || errors.Is(err, vm.ErrRuntimeOutOfGas) {
 		return
