@@ -235,25 +235,72 @@ func signedReplay(t *testing.T, prestate erigontypes.GenesisAlloc, tx *erigontyp
 	return doc
 }
 
-// TestFailedTransactionGasMatchesChain requires a failed transaction's rows to hold all the gas it was charged,
-// and its simulation to pay as much outside its opcodes.
+// TestFailedTransactionGasMatchesChain requires a failed transaction's rows to hold all the gas it was charged:
+// what it burned by failing on the opcode that failed, or outside its opcodes when none did.
 func TestFailedTransactionGasMatchesChain(t *testing.T) {
-	empty := common.HexToAddress("0x00000000000000000000000000000000deadbeef")
+	var (
+		empty    = common.HexToAddress("0x00000000000000000000000000000000deadbeef")
+		contract = common.HexToAddress("0x00000000000000000000000000000000c0ffee00")
+		child    = common.HexToAddress("0x00000000000000000000000000000000c0ffee01")
+		ecAdd    = common.HexToAddress("0x06")
+	)
 
 	// Both read memory far out: one cannot pay for it, the other can and then reverts.
 	outOfGas := []byte{byte(vm.PUSH4), 0xff, 0xff, 0xff, 0xff, byte(vm.MLOAD)}
 	revert := []byte{byte(vm.PUSH2), 0xff, 0xff, byte(vm.MLOAD), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.REVERT)}
 
-	for name, tx := range map[string]*erigontypes.DynamicFeeTransaction{
-		"creation out of gas, its account paid from gas left":      {CommonTx: erigontypes.CommonTx{GasLimit: 1_000_000, Data: outOfGas}},
-		"creation out of gas, its account paid from the reservoir": {CommonTx: erigontypes.CommonTx{GasLimit: 1<<24 + 1_000_000, Data: outOfGas}},
-		"creation out of gas, its account paid from both":          {CommonTx: erigontypes.CommonTx{GasLimit: 1<<24 + 100_000, Data: outOfGas}},
-		"creation that reverts":                                    {CommonTx: erigontypes.CommonTx{GasLimit: 1_000_000, Data: revert}},
-		"creation out of gas before it starts":                     {CommonTx: erigontypes.CommonTx{GasLimit: 150_000, Data: outOfGas}},
-		"transfer to a new account out of gas":                     {CommonTx: erigontypes.CommonTx{GasLimit: 150_000, To: &empty, Value: *uint256.NewInt(1)}},
+	// The transactions below can pay each slot's execution gas, but not the state gas of the last one.
+	newSlot := func(slot byte) []byte { return []byte{byte(vm.PUSH1), 1, byte(vm.PUSH1), slot, byte(vm.SSTORE)} }
+	callChild := append(append(bytes.Repeat([]byte{byte(vm.PUSH0)}, 5), asmPush(0xc0ffee01)...), byte(vm.GAS), byte(vm.CALL))
+	payEmpty := append(append(bytes.Repeat([]byte{byte(vm.PUSH0)}, 4), byte(vm.PUSH1), 1), append(asmPush(0xdeadbeef), byte(vm.GAS), byte(vm.CALL))...)
+	deploy := func(size uint64) []byte { return append(asmPush(size), byte(vm.PUSH0), byte(vm.RETURN)) }
+
+	call := func(gasLimit uint64) *erigontypes.DynamicFeeTransaction {
+		return &erigontypes.DynamicFeeTransaction{CommonTx: erigontypes.CommonTx{GasLimit: gasLimit, To: &contract}}
+	}
+	creation := func(gasLimit uint64, initcode []byte) *erigontypes.DynamicFeeTransaction {
+		return &erigontypes.DynamicFeeTransaction{CommonTx: erigontypes.CommonTx{GasLimit: gasLimit, Data: initcode}}
+	}
+
+	for name, tt := range map[string]struct {
+		tx      *erigontypes.DynamicFeeTransaction
+		code    []byte
+		failed  string // the opcode that failed, which holds the burned gas
+		outside bool   // no opcode failed, so the burned gas is outside them. The simulator does not count it there.
+	}{
+		"creation out of gas, its account paid from gas left":      {tx: creation(1_000_000, outOfGas), failed: "MLOAD"},
+		"creation out of gas, its account paid from the reservoir": {tx: creation(1<<24+1_000_000, outOfGas), failed: "MLOAD"},
+		"creation out of gas, its account paid from both":          {tx: creation(1<<24+100_000, outOfGas), failed: "MLOAD"},
+		"creation that reverts":                                    {tx: creation(1_000_000, revert)},
+		"creation out of gas before it starts":                     {tx: creation(150_000, outOfGas)},
+		"transfer to a new account out of gas": {tx: &erigontypes.DynamicFeeTransaction{
+			CommonTx: erigontypes.CommonTx{GasLimit: 150_000, To: &empty, Value: *uint256.NewInt(1)},
+		}},
+
+		"slot out of state gas":                           {tx: call(100_000), code: newSlot(1), failed: "SSTORE"},
+		"slot out of state gas after another":             {tx: call(200_000), code: append(newSlot(1), newSlot(2)...), failed: "SSTORE"},
+		"slot out of state gas after one made by a child": {tx: call(200_000), code: append(callChild, newSlot(2)...), failed: "SSTORE"},
+		"out of gas after a slot paid from both":          {tx: call(1<<24 + 50_000), code: append(append(newSlot(1), asmMstore(4_800_000, 1)...), newSlot(2)...), failed: "MSTORE"},
+		"new account out of state gas":                    {tx: call(150_000), code: payEmpty, failed: "CALL"},
+		"invalid opcode":                                  {tx: call(200_000), code: append(newSlot(1), byte(vm.INVALID)), failed: "INVALID"},
+		"bad jump":                                        {tx: call(200_000), code: append(newSlot(1), byte(vm.PUSH0), byte(vm.JUMP)), failed: "JUMP"},
+
+		"creation that cannot pay for its code":                     {tx: creation(300_000, deploy(1_000)), outside: true},
+		"creation that cannot pay for its code after a slot":        {tx: creation(400_000, append(newSlot(1), deploy(1_000)...)), outside: true},
+		"creation that cannot pay for its code, from the reservoir": {tx: creation(1<<24+100_000, deploy(20_000)), outside: true},
+		"creation of too much code":                                 {tx: creation(1<<24+110_000_000, deploy(65_537)), outside: true},
+		"creation of code that starts with 0xef":                    {tx: creation(400_000, append(asmMstore8(0, 0xef), deploy(1)...)), outside: true},
+		"creation out of gas returning its code":                    {tx: creation(1_000_000, deploy(10_000_000)), failed: "RETURN"},
+
+		"precompile that fails": {tx: &erigontypes.DynamicFeeTransaction{
+			CommonTx: erigontypes.CommonTx{GasLimit: 100_000, To: &ecAdd, Data: bytes.Repeat([]byte{1}, 128)},
+		}, outside: true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			doc := signedReplay(t, erigontypes.GenesisAlloc{}, tx)
+			doc := signedReplay(t, erigontypes.GenesisAlloc{
+				contract: {Balance: big.NewInt(100), Code: append(tt.code, byte(vm.STOP))},
+				child:    {Balance: big.NewInt(0), Code: append(newSlot(1), byte(vm.STOP))},
+			}, tt.tx)
 			src := newAmsterdamReplaySource(t, doc)
 			rows := extractReplayRows(t, src, src.txn, doc).frames
 			root := rootRow(t, rows)
@@ -269,11 +316,53 @@ func TestFailedTransactionGasMatchesChain(t *testing.T) {
 				}
 			}
 
+			if tt.failed != "" {
+				require.Greater(t, opcodeGas(rows)[frameOpcode{0, tt.failed}], src.gas/2, "gas of the failed opcode")
+			}
+
 			result, _ := simulate(t, src, nil)
 			require.Equal(t, src.gas, result.GasUsed)
-			require.Equal(t, topLevel, result.TopLevelGas)
+
+			if tt.outside {
+				require.Greater(t, topLevel, src.gas/4)
+				require.Less(t, opcodeGas(rows)[frameOpcode{0, "RETURN"}], src.gas/10, "gas of the opcode that ended the creation")
+			} else {
+				require.Equal(t, topLevel, result.TopLevelGas)
+			}
 		})
 	}
+}
+
+// frameTransaction is an EIP-8141 transaction, which only erigon main defines.
+type frameTransaction struct{ erigontypes.Transaction }
+
+func (frameTransaction) Type() byte { return 0x06 }
+
+// TestFailedFrameTransactionKeepsOpcodeGas ends a transaction of two frames the way erigon main does: each frame
+// ends at depth 0, then the transaction does, with the gas of its receipt and the error of the frame that failed.
+func TestFailedFrameTransactionKeepsOpcodeGas(t *testing.T) {
+	tracer := NewStructLogTracer(StructLogConfig{})
+	tracer.amsterdam = true
+	hooks := tracer.Hooks()
+
+	hooks.OnTxStart(nil, frameTransaction{}, accounts.Address{})
+	tracer.OnEnter(0, byte(vm.CALL), accounts.Address{}, accounts.Address{}, false, nil, 0, uint256.Int{}, nil)
+
+	for _, frame := range []struct {
+		op   vm.OpCode
+		cost uint64
+		err  error
+	}{{vm.INVALID, 0, vm.ErrOutOfGas}, {vm.JUMPDEST, 1, nil}} {
+		tracer.OnEnter(0, byte(vm.CALL), accounts.Address{}, accounts.Address{}, false, nil, 50_000, uint256.Int{}, nil)
+		tracer.OnOpcode(0, byte(frame.op), 50_000, frame.cost, newMockOpContext(0), nil, 1, frame.err)
+		tracer.OnExit(0, nil, 50_000, frame.err, frame.err != nil)
+	}
+
+	tracer.OnExit(0, nil, 71_000, vm.ErrOutOfGas, false)
+
+	logs := tracer.GetTraceTransaction().Structlogs
+	require.Len(t, logs, 2)
+	require.Equal(t, uint64(1), logs[1].GasUsed, "the last opcode ran in the frame that succeeded")
 }
 
 // newAmsterdamReplaySource replays on Hoodi with Amsterdam active, which erigon before v3.8.3 does not
