@@ -20,6 +20,7 @@ package xatu
 
 import (
 	"encoding/hex"
+	"errors"
 
 	"github.com/holiman/uint256"
 
@@ -129,6 +130,9 @@ type StructLogTracer struct {
 	// amsterdam is set when the EVM runs Amsterdam rules.
 	amsterdam bool
 
+	// frameTransaction is set for an EIP-8141 transaction, whose frames all end at depth 0.
+	frameTransaction bool
+
 	topLevel topLevelGas
 }
 
@@ -163,9 +167,13 @@ func (t *StructLogTracer) Hooks() *tracing.Hooks {
 	return hooks
 }
 
+// frameTxType is the type of an EIP-8141 transaction, which erigon releases do not define yet.
+const frameTxType = 0x06
+
 // OnTxStart is called when a transaction starts.
-func (t *StructLogTracer) OnTxStart(env *tracing.VMContext, _ types.Transaction, _ accounts.Address) {
+func (t *StructLogTracer) OnTxStart(env *tracing.VMContext, txn types.Transaction, _ accounts.Address) {
 	t.env = env
+	t.frameTransaction = txn != nil && txn.Type() == frameTxType
 }
 
 // OnTxEnd is called when a transaction ends.
@@ -470,10 +478,38 @@ func (t *StructLogTracer) captureExit(depth int, output []byte, gasUsed mdgas.Md
 	}
 
 	t.topLevel.exit(output, gasUsed.Execution, rootDeposit, params.Keccak256WordGas, err)
+	t.settleBurnedGas(gasUsed.Execution, err)
 
 	t.output = make([]byte, len(output))
 	copy(t.output, output)
 	t.err = err
+}
+
+// settleBurnedGas records the gas an Amsterdam transaction lost by failing with err, which no opcode's cost
+// holds, so that its trace adds up to the frameGas its root frame used. The opcode that failed gets it. When
+// none did, because a creation's code could not be stored or a precompile failed, it is top-level gas.
+func (t *StructLogTracer) settleBurnedGas(frameGas uint64, err error) {
+	if !t.amsterdam || t.frameTransaction || err == nil || errors.Is(err, vm.ErrRuntimeOutOfGas) {
+		return
+	}
+
+	burned := frameGas
+
+	for i := range t.logs {
+		if t.logs[i].Depth == 1 {
+			burned -= t.logs[i].GasUsed
+		}
+	}
+
+	codeNotStored := errors.Is(err, vm.ErrCodeStoreOutOfGas) || errors.Is(err, vm.ErrMaxCodeSizeExceeded) || errors.Is(err, vm.ErrInvalidCode)
+
+	if len(t.logs) == 0 || codeNotStored {
+		t.topLevel.total += burned
+
+		return
+	}
+
+	t.logs[len(t.logs)-1].GasUsed += burned
 }
 
 // GetTraceTransaction returns the trace result in execution-processor format.
