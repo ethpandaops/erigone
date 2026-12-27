@@ -1,5 +1,5 @@
 diff --git a/cmd/utils/flags.go b/cmd/utils/flags.go
-index 4d794c9..7b7149c 100644
+index e0f8296..76f52b7 100644
 --- a/cmd/utils/flags.go
 +++ b/cmd/utils/flags.go
 @@ -1309,6 +1309,12 @@ var (
@@ -62,7 +62,7 @@ index 1f62a57..bba2cf9 100644
  		return nil, ErrGasUintOverflow
  	}
 diff --git a/execution/state/transaction_state.go b/execution/state/transaction_state.go
-index be606b6..bd0251d 100644
+index cdd6189..2bd8f05 100644
 --- a/execution/state/transaction_state.go
 +++ b/execution/state/transaction_state.go
 @@ -132,6 +132,9 @@ func (aa AccessSet) Merge(other AccessSet) AccessSet {
@@ -88,7 +88,7 @@ index be606b6..bd0251d 100644
  // numbering back to zero, keeping the state changes Reset would drop.
  func (ts *TransactionState) ResetLogs() {
 diff --git a/execution/tracing/hooks.go b/execution/tracing/hooks.go
-index c853680..ec951b5 100644
+index 409931a..762cc03 100644
 --- a/execution/tracing/hooks.go
 +++ b/execution/tracing/hooks.go
 @@ -56,6 +56,9 @@ type TransactionState interface {
@@ -316,10 +316,10 @@ index b7fb3af..f59cf04 100644
  		require.Equal(t, want, got)
  		require.Zero(t, left)
 diff --git a/execution/vm/evm.go b/execution/vm/evm.go
-index c4b3605..0e9a2f0 100644
+index f0a0567..e2ff088 100644
 --- a/execution/vm/evm.go
 +++ b/execution/vm/evm.go
-@@ -95,7 +95,7 @@ func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdG
+@@ -100,7 +100,7 @@ func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdG
  		}
  	}
  	if identity && len(input) == 0 || !identity && appender == nil {
@@ -328,7 +328,7 @@ index c4b3605..0e9a2f0 100644
  	}
  	var size uint64 // an appender's output size is known only after it runs; the cap is checked then
  	if identity {
-@@ -103,9 +103,12 @@ func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdG
+@@ -108,9 +108,12 @@ func (evm *EVM) runPrecompile(p PrecompiledContract, input []byte, gas mdgas.MdG
  	}
  	buf := evm.outputBuffer(evm.depth+1, size)
  	if buf == nil {
@@ -342,10 +342,10 @@ index c4b3605..0e9a2f0 100644
  	if gas.Execution < gasCost {
  		return nil, gas, ErrOutOfGas
  	}
-@@ -187,6 +190,10 @@ type EVM struct {
- 	returnData []byte // Last CALL's return data for subsequent reuse
+@@ -193,6 +196,10 @@ type EVM struct {
  
- 	spareFrame *CallContext // a finished nested frame's context, see putCallContext
+ 	spareFrame  *CallContext // a finished nested frame's context, see putCallContext
+ 	frameStacks *frameStacks // operand stacks of the active frames, from frameStacksPool
 +
 +	// GasSchedule allows overriding gas costs for simulation.
 +	// When nil, standard params.X values are used.
@@ -353,7 +353,7 @@ index c4b3605..0e9a2f0 100644
  }
  
  // evmSizeClass is the Go allocation size class EVM fills. A field added here
-@@ -937,7 +944,7 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
+@@ -943,7 +950,7 @@ func (evm *EVM) createWithPreparation(caller accounts.Address, codeAndHash *code
  		if evm.chainRules.IsAmsterdam {
  			executionGas = params.Keccak256WordGas * ToWordSize(uint64(len(ret)))
  		} else {
@@ -362,7 +362,7 @@ index c4b3605..0e9a2f0 100644
  		}
  		var gasOK bool
  		gasRemaining, _, gasOK = useMdGas(gasRemaining, executionGas, mdgas.ExecutionGas, evm.Config().Tracer, tracing.GasChangeCallCodeStorage)
-@@ -1064,6 +1071,7 @@ func (evm *EVM) GetVMContext() *tracing.VMContext {
+@@ -1070,6 +1077,7 @@ func (evm *EVM) GetVMContext() *tracing.VMContext {
  		GasPrice:         evm.TxContext.GasPrice,
  		ChainConfig:      evm.ChainConfig(),
  		TransactionState: evm.TransactionState(),
@@ -384,7 +384,7 @@ index 11282f7..34321c2 100644
  
  func KeepsFastPath(tracer *tracing.Hooks) bool { return keepsFastPath(tracer) }
 diff --git a/execution/vm/gas_table.go b/execution/vm/gas_table.go
-index 98a3fb4..fc5cd62 100644
+index 8780f2e..bc30033 100644
 --- a/execution/vm/gas_table.go
 +++ b/execution/vm/gas_table.go
 @@ -93,7 +93,7 @@ func totalMemoryGas(words uint64) uint64 {
@@ -628,7 +628,7 @@ index 98a3fb4..fc5cd62 100644
  		}
  	}
 diff --git a/execution/vm/interpreter.go b/execution/vm/interpreter.go
-index c984c73..f827a26 100644
+index ad4f905..a56e2f3 100644
 --- a/execution/vm/interpreter.go
 +++ b/execution/vm/interpreter.go
 @@ -62,6 +62,10 @@ type Config struct {
@@ -642,7 +642,7 @@ index c984c73..f827a26 100644
  }
  
  func (vmConfig *Config) HasEip3860(rules *chain.Rules) bool {
-@@ -496,7 +500,18 @@ func LookupInstructionSet(rules *chain.Rules) JumpTable {
+@@ -502,7 +506,18 @@ func LookupInstructionSet(rules *chain.Rules) JumpTable {
  	return *jumpTable(rules, Config{})
  }
  
@@ -662,7 +662,7 @@ index c984c73..f827a26 100644
  	switch {
  	case chainRules.IsBogota:
 diff --git a/execution/vm/jump_table.go b/execution/vm/jump_table.go
-index 3fd1c8c..9bdc980 100644
+index 31cb49c..5153f58 100644
 --- a/execution/vm/jump_table.go
 +++ b/execution/vm/jump_table.go
 @@ -54,6 +54,17 @@ type operation struct {
@@ -814,10 +814,10 @@ index 7f54d48..81392f6 100644
  	&utils.CommitmentPlainValuesFlag,
  }
 diff --git a/node/eth/backend.go b/node/eth/backend.go
-index 1a090b9..a896852 100644
+index 3b49e7c..8e15e41 100644
 --- a/node/eth/backend.go
 +++ b/node/eth/backend.go
-@@ -1073,8 +1073,23 @@ func (s *Ethereum) Init(stack *node.Node, config *ethconfig.Config) error {
+@@ -1081,8 +1081,23 @@ func (s *Ethereum) Init(stack *node.Node, config *ethconfig.Config) error {
  		s.logger.Info("[witness-cache] eager witness cache enabled", "blocks", jsonrpc.WitnessCacheCapacity(httpRpcCfg.WitnessCacheBlocks), "headCapture", headCaptureMode)
  	}
  
